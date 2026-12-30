@@ -1,6 +1,6 @@
 param(
     [string]$ArtifactDirectory = (Join-Path $PSScriptRoot '..\artifacts\downloads\cnxq'),
-    [switch]$PublishBootstrapInstaller,
+    [switch]$PublishInstaller,
     [string]$TargetBranch = 'main'
 )
 
@@ -152,10 +152,10 @@ foreach ($entry in $manifest.updaterFiles) {
 $installerName = "ChinaChessAssistant-$($manifest.version)-Setup.exe"
 $installerPath = Join-Path $artifactDirectory $installerName
 $legacyInstallerManifest = $null
-if ($PublishBootstrapInstaller) {
+if ($PublishInstaller) {
     if (-not (Test-Path -LiteralPath $installerManifestPath -PathType Leaf) -or
         -not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
-        throw 'The bootstrap installer and its latest.json manifest must be built before publishing.'
+        throw 'The full installer and its latest.json manifest must be built before publishing.'
     }
     $legacyInstallerManifest = [IO.File]::ReadAllText(
         $installerManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -241,8 +241,8 @@ try {
             $updaterChanged = $true
         }
     }
-    if ($updaterChanged -and -not $PublishBootstrapInstaller) {
-        throw 'The update helper changed. Build and publish a full bootstrap installer for this release.'
+    if ($updaterChanged -and -not $PublishInstaller) {
+        throw 'The update helper changed. Build and publish a full installer for this release.'
     }
     if (-not (Test-Path -LiteralPath $legacyUpdateManifestPath -PathType Leaf)) {
         if (-not (Test-Path -LiteralPath $deltaManifestPath -PathType Leaf)) {
@@ -380,7 +380,7 @@ try {
             'release', 'upload', $tag, '--repo', $repository) + $batch)
     }
 
-    if ($PublishBootstrapInstaller) {
+    if ($PublishInstaller) {
         $null = Invoke-GitHubCli -Arguments @(
             'release', 'upload', $tag, '--repo', $repository,
             $installerPath, $installerManifestPath)
@@ -395,8 +395,8 @@ try {
         'release', 'edit', $tag, '--repo', $repository, '--draft=false')
 
     Write-Output "Published GitHub release $tag with $($changedFiles.Count) changed files."
-    if ($PublishBootstrapInstaller) {
-        Write-Output "Published bootstrap installer: $installerName"
+    if ($PublishInstaller) {
+        Write-Output "Published full installer: $installerName"
     }
 }
 finally {

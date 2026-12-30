@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.55"
+  #define AppVersion "1.0.57"
 #endif
 
 #ifndef PublishDir
@@ -8,14 +8,6 @@
 
 #ifndef ArtifactDir
   #define ArtifactDir "..\artifacts"
-#endif
-
-#ifndef RuntimeInstallerPath
-  #define RuntimeInstallerPath "..\net8\windowsdesktop-runtime-8.0.34-win-x64.exe"
-#endif
-
-#ifndef RuntimeInstallerName
-  #define RuntimeInstallerName "windowsdesktop-runtime-8.0.34-win-x64.exe"
 #endif
 
 [Setup]
@@ -49,7 +41,6 @@ Name: "startup"; Description: "Start the assistant when I sign in to Windows"; G
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "ChinaChessUpdater.exe;release-manifest.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PublishDir}\ChinaChessUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PublishDir}\release-manifest.json"; DestDir: "{app}\Data\Updates"; DestName: "installed-manifest.json"; Flags: ignoreversion
-Source: "{#RuntimeInstallerPath}"; DestDir: "{tmp}"; DestName: "{#RuntimeInstallerName}"; Flags: dontcopy
 
 [Dirs]
 Name: "{app}\Data"; Permissions: users-modify
@@ -71,7 +62,6 @@ const
 
 var
   ForcedUpdate: Boolean;
-  RuntimeRestartRequired: Boolean;
 
 function IsDotNet8DesktopRuntimeInstalled(): Boolean;
 var
@@ -123,57 +113,41 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  RuntimeInstallerPath: string;
-  ResultCode: Integer;
 begin
   Result := '';
   NeedsRestart := False;
-  if IsDotNet8DesktopRuntimeInstalled() then
+  if WizardSilent and not IsDotNet8DesktopRuntimeInstalled() then
+    Result := '.NET 8 Windows Desktop Runtime is required for silent installation. Install it from https://dotnet.microsoft.com/download/dotnet/8.0, then run Setup again.';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ErrorCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or IsDotNet8DesktopRuntimeInstalled() or WizardSilent then
     Exit;
 
   if MsgBox(
-       '未检测到 .NET 8 桌面运行环境。安装主程序前需要先安装此运行环境，系统可能会显示管理员权限确认。现在安装吗？',
+       '.NET 8 Windows Desktop Runtime 尚未安装。象棋助手已经安装，但暂时无法启动。请打开微软官方下载页面，手动下载并安装 .NET 8 Desktop Runtime（x64）后再启动助手。现在打开下载页面吗？',
        mbConfirmation, MB_YESNO) <> IDYES then
-  begin
-    Result := '.NET 8 桌面运行环境尚未安装，无法继续安装象棋助手。';
     Exit;
-  end;
 
-  ExtractTemporaryFile('{#RuntimeInstallerName}');
-  RuntimeInstallerPath := ExpandConstant('{tmp}\{#RuntimeInstallerName}');
-  if not Exec(
-       RuntimeInstallerPath,
-       '/install /passive /norestart',
+  if not ShellExec(
+       'open',
+       'https://dotnet.microsoft.com/download/dotnet/8.0',
+       '',
        '',
        SW_SHOWNORMAL,
-       ewWaitUntilTerminated,
-       ResultCode) then
-  begin
-    Result := '无法启动 .NET 8 桌面运行环境安装程序。';
-    Exit;
-  end;
-
-  if (ResultCode <> 0) and (ResultCode <> 3010) and (ResultCode <> 1641) and
-     not IsDotNet8DesktopRuntimeInstalled() then
-  begin
-    Result := Format('.NET 8 桌面运行环境安装失败，安装程序退出代码：%d。', [ResultCode]);
-    Exit;
-  end;
-
-  if (ResultCode = 3010) or (ResultCode = 1641) then
-  begin
-    NeedsRestart := True;
-    RuntimeRestartRequired := True;
-    Exit;
-  end;
-  if not IsDotNet8DesktopRuntimeInstalled() then
-    Result := '.NET 8 桌面运行环境安装后仍未检测到，请完成系统重启后重新运行安装程序。';
+       ewNoWait,
+       ErrorCode) then
+    MsgBox(
+      '无法自动打开微软下载页面。请在浏览器中访问：https://dotnet.microsoft.com/download/dotnet/8.0',
+      mbError, MB_OK);
 end;
 
 function CanLaunchApplication(): Boolean;
 begin
-  Result := not RuntimeRestartRequired;
+  Result := IsDotNet8DesktopRuntimeInstalled();
 end;
 
 procedure InitializeWizard();

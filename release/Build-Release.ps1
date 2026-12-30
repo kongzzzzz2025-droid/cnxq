@@ -9,9 +9,7 @@ param(
 
     [string]$InnoSetupCompiler,
 
-    [string]$DesktopRuntimeInstallerPath,
-
-    [switch]$BuildBootstrapInstaller
+    [switch]$BuildInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,11 +26,6 @@ $installedManifestPath = Join-Path $publishDirectory 'release-manifest.json'
 $installerName = "ChinaChessAssistant-$Version-Setup.exe"
 $installerPath = Join-Path $artifactDirectory $installerName
 $manifestPath = Join-Path $artifactDirectory 'latest.json'
-$runtimeInstallerName = 'windowsdesktop-runtime-8.0.34-win-x64.exe'
-if ([string]::IsNullOrWhiteSpace($DesktopRuntimeInstallerPath)) {
-    $DesktopRuntimeInstallerPath = Join-Path $projectRoot "net8\$runtimeInstallerName"
-}
-$runtimeInstallerPath = [IO.Path]::GetFullPath($DesktopRuntimeInstallerPath)
 $requiredPublishFiles = @(
     'ChinaChessAssistant.exe',
     'ChinaChessAssistant.dll',
@@ -117,18 +110,8 @@ if ($compiler) {
     }
 }
 
-if ($BuildBootstrapInstaller -and -not $compiler) {
+if ($BuildInstaller -and -not $compiler) {
     throw 'Inno Setup 6/7 compiler (ISCC.exe) was not found on PATH, in registry entries, or in standard system/per-user install folders. Pass -InnoSetupCompiler to specify its full path.'
-}
-if ($BuildBootstrapInstaller) {
-    if (-not (Test-Path -LiteralPath $runtimeInstallerPath -PathType Leaf)) {
-        throw "The .NET 8 Desktop Runtime installer was not found: $runtimeInstallerPath"
-    }
-    $runtimeSignature = Get-AuthenticodeSignature -FilePath $runtimeInstallerPath
-    if ($runtimeSignature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or
-        $runtimeSignature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
-        throw "The .NET Desktop Runtime installer does not have a valid Microsoft signature: $runtimeInstallerPath"
-    }
 }
 
 New-Item -ItemType Directory -Force -Path $artifactDirectory | Out-Null
@@ -262,14 +245,12 @@ $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($releaseManifestPath, $manifestJson, $utf8WithoutBom)
 [System.IO.File]::WriteAllText($installedManifestPath, $manifestJson, $utf8WithoutBom)
 
-if ($BuildBootstrapInstaller) {
+if ($BuildInstaller) {
     Write-Output "Using Inno Setup compiler: $compiler"
     & $compiler `
         "/DAppVersion=$Version" `
         "/DPublishDir=$publishDirectory" `
         "/DArtifactDir=$artifactDirectory" `
-        "/DRuntimeInstallerPath=$runtimeInstallerPath" `
-        "/DRuntimeInstallerName=$runtimeInstallerName" `
         (Join-Path $PSScriptRoot 'ChinaChessAssistant.iss')
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup failed with exit code $LASTEXITCODE."
@@ -289,8 +270,8 @@ if ($BuildBootstrapInstaller) {
         $manifestPath,
         ($legacyManifest | ConvertTo-Json -Depth 3),
         $utf8WithoutBom)
-    Write-Output "Bootstrap installer: $installerPath"
-    Write-Output "Legacy manifest:     $manifestPath"
+    Write-Output "Full installer:    $installerPath"
+    Write-Output "Installer manifest: $manifestPath"
 }
 
 Write-Output "Full release manifest: $releaseManifestPath"
