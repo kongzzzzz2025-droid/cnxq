@@ -50,7 +50,14 @@ Windows 桌面象棋助手：选中游戏窗口后自动扫描棋盘、识别局
 
 软件安装包、更新清单和增量文件均发布到公开的 [GitHub Releases](https://github.com/kongzzzzz2025-droid/cnxq/releases)。增量文件以 SHA-256 命名为 `update-<hash>.blob`；后续 Release 仅附带新增或变化的内容，未变化文件继续引用先前 Release 中经过校验的同一内容。新 Release 先以草稿创建，上传内容资产后再上传 `updates-latest.json` 并公开，避免客户端读到尚未完整上传的清单。首发安装器和 `latest.json` 固定保留在 `v1.0.53`；已安装旧版用户需手动安装首发版本后才会从 GitHub 接收后续增量更新。授权码签发、激活和续验服务仍独立使用 Cloudflare，不属于软件发布链路。
 
-发布前将按三段式版本号和更新说明构建。构建脚本会自动查找系统及当前用户的 Inno Setup 6（包括 winget per-user 安装）；自定义路径可通过 `-InnoSetupCompiler` 指定。推荐在 GitHub Actions 的 `Publish release` 工作流中手动发布：选择 `main` 分支，输入新版本号和更新说明；首次迁移或需要完整安装器时勾选 bootstrap。工作流使用限于 `contents: write` 的短期 `GITHUB_TOKEN`，自动测试、打包并发布草稿 Release，不需要个人访问令牌。代码必须先推送到公开仓库的 `main` 分支。也可在 Windows 本地执行下列命令；此方式需安装 GitHub CLI (`gh`)、执行 `gh auth login`，并拥有仓库写权限。迁移首发示例：
+发布前将按三段式版本号和更新说明构建。构建脚本会自动查找系统及当前用户的 Inno Setup 6（包括 winget per-user 安装）；自定义路径可通过 `-InnoSetupCompiler` 指定。推荐将带注释的版本标签推送到 `main` 当前提交，自动触发 GitHub Actions 的 `Publish release` 工作流；标签说明会作为更新说明，首发 `v1.0.53` 自动附带 bootstrap 安装器。工作流使用限于 `contents: write` 的短期 `GITHUB_TOKEN`，自动测试、打包并发布草稿 Release，不需要个人访问令牌。也可在 GitHub Actions 手动运行该工作流并填写版本号、更新说明和 bootstrap 选项。代码必须先推送到公开仓库的 `main` 分支。Windows 本地发布需安装 GitHub CLI (`gh`)、执行 `gh auth login` 并拥有仓库写权限。自动发布示例：
+
+```powershell
+git tag -a v1.0.53 -m "迁移软件发布与增量更新到 GitHub"
+git push origin v1.0.53
+```
+
+本地迁移首发示例：
 
 ```powershell
 .\release\Build-Release.ps1 -Version 1.0.53 -ReleaseNotes "迁移软件发布与增量更新到 GitHub" -BuildBootstrapInstaller
