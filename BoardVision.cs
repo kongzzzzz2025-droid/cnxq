@@ -767,6 +767,7 @@ internal sealed class BoardVision
             kingCandidateSides[square] = char.IsUpper(internalPiece) ? 'K' : 'k';
         }
 
+        var visuallyClassifiedPieces = (char[])board.Clone();
         var visualPieceScores = pieceScores.ToDictionary(
             pair => pair.Key, pair => new Dictionary<char, double>(pair.Value));
         if (!incremental && standardOpeningLayout && usePieceCountConstraints)
@@ -833,7 +834,10 @@ internal sealed class BoardVision
             var assignedType = char.ToUpperInvariant(board[square]);
             if (usePieceCountConstraints)
             {
-                if (assignedType == 'K' && IsPalaceSquare(square) && assignedCounts[sideIndex, 0] == 1)
+                if (assignedType == 'K' &&
+                    IsPalaceSquare(square) &&
+                    assignedCounts[sideIndex, 0] == 1 &&
+                    visuallyClassifiedPieces[square] == board[square])
                     continue;
                 if (WasGlyphAssignmentOverridden(board[square], square, scores))
                     MarkUncertain(square, "全局棋子数量约束覆盖了单格视觉首选");
@@ -1829,46 +1833,96 @@ internal sealed class BoardVision
             rows.Value.End - rows.Value.Start);
     }
 
-    private static void AssignPieceTypes(
+    internal static void AssignPieceTypes(
         char[] board,
         Dictionary<int, Dictionary<char, double>> pieceScores)
     {
         foreach (var isBottomSide in new[] { true, false })
         {
-            var squares = Enumerable.Range(0, board.Length)
-                .Where(square => board[square] != '\0' &&
-                                 char.IsUpper(board[square]) == isBottomSide &&
-                                 pieceScores.ContainsKey(square))
+            var king = isBottomSide ? 'K' : 'k';
+            var hasLegalKingSquare = Enumerable.Range(0, board.Length)
+                .Any(square => board[square] != '\0' &&
+                               char.IsUpper(board[square]) == isBottomSide &&
+                               XiangqiPieceRules.IsValidSquare(king, square));
+            if (!hasLegalKingSquare)
+            {
+                AssignBestVisualPieceTypes(board, pieceScores);
+                return;
+            }
+        }
+
+        var assignedBoard = (char[])board.Clone();
+        foreach (var isBottomSide in new[] { true, false })
+        {
+            if (!AssignPieceTypesForSide(
+                    assignedBoard, pieceScores, isBottomSide))
+            {
+                AssignBestVisualPieceTypes(board, pieceScores);
+                return;
+            }
+        }
+
+        Array.Copy(assignedBoard, board, board.Length);
+    }
+
+    private static bool AssignPieceTypesForSide(
+        char[] board,
+        Dictionary<int, Dictionary<char, double>> pieceScores,
+        bool isBottomSide)
+    {
+        var squares = Enumerable.Range(0, board.Length)
+            .Where(square => board[square] != '\0' &&
+                             char.IsUpper(board[square]) == isBottomSide &&
+                             pieceScores.ContainsKey(square))
+            .ToArray();
+        if (squares.Length == 0 || squares.Length > PieceLimits.Sum())
+            return false;
+
+        var king = isBottomSide ? 'K' : 'k';
+        var kingSquares = squares
+            .Where(square => XiangqiPieceRules.IsValidSquare(king, square))
+            .ToArray();
+        var bestCost = double.PositiveInfinity;
+        Dictionary<int, char>? bestAssignment = null;
+
+        foreach (var kingSquare in kingSquares)
+        {
+            var remainingSquares = squares
+                .Where(square => square != kingSquare)
                 .ToArray();
-            if (squares.Length == 0 || squares.Length > PieceLimits.Sum()) continue;
+            if (remainingSquares.Length > PieceLimits.Skip(1).Sum())
+                continue;
 
             var source = 0;
             var pieceStart = 1;
-            var typeStart = pieceStart + squares.Length;
-            var sink = typeStart + PieceTypes.Length;
-            var graph = Enumerable.Range(0, sink + 1).Select(_ => new List<FlowEdge>()).ToArray();
-            var assignmentEdges = new FlowEdge[squares.Length, PieceTypes.Length];
-            for (var index = 0; index < squares.Length; index++)
+            var typeStart = pieceStart + remainingSquares.Length;
+            var nonKingTypeCount = PieceTypes.Length - 1;
+            var sink = typeStart + nonKingTypeCount;
+            var graph = Enumerable.Range(0, sink + 1)
+                .Select(_ => new List<FlowEdge>())
+                .ToArray();
+            var assignmentEdges = new FlowEdge?[remainingSquares.Length, nonKingTypeCount];
+            for (var index = 0; index < remainingSquares.Length; index++)
             {
-                var square = squares[index];
+                var square = remainingSquares[index];
                 AddFlowEdge(graph, source, pieceStart + index, 1, 0);
 
-                for (var type = 0; type < PieceTypes.Length; type++)
+                for (var type = 1; type < PieceTypes.Length; type++)
                 {
                     var code = isBottomSide ? PieceTypes[type] : char.ToLowerInvariant(PieceTypes[type]);
                     var distance = pieceScores[square].TryGetValue(code, out var score) ? score : 1.0;
                     if (!XiangqiPieceRules.IsValidSquare(code, square))
-                        distance += 1.0;
-                    pieceScores[square][code] = distance;
-                    assignmentEdges[index, type] = AddFlowEdge(
-                        graph, pieceStart + index, typeStart + type, 1, distance);
+                        continue;
+                    assignmentEdges[index, type - 1] = AddFlowEdge(
+                        graph, pieceStart + index, typeStart + type - 1, 1, distance);
                 }
             }
 
-            for (var type = 0; type < PieceTypes.Length; type++)
-                AddFlowEdge(graph, typeStart + type, sink, PieceLimits[type], 0);
+            for (var type = 1; type < PieceTypes.Length; type++)
+                AddFlowEdge(graph, typeStart + type - 1, sink, PieceLimits[type], 0);
 
-            for (var flow = 0; flow < squares.Length; flow++)
+            var flow = 0;
+            for (var unit = 0; unit < remainingSquares.Length; unit++)
             {
                 var distances = Enumerable.Repeat(double.PositiveInfinity, graph.Length).ToArray();
                 var previousNodes = Enumerable.Repeat(-1, graph.Length).ToArray();
@@ -1901,15 +1955,46 @@ internal sealed class BoardVision
                     edge.Capacity--;
                     graph[node][edge.ReverseIndex].Capacity++;
                 }
+                flow++;
             }
 
-            for (var index = 0; index < squares.Length; index++)
-            for (var type = 0; type < PieceTypes.Length; type++)
-                if (assignmentEdges[index, type].Capacity == 0)
-                    board[squares[index]] = isBottomSide
-                        ? PieceTypes[type]
-                        : char.ToLowerInvariant(PieceTypes[type]);
+            if (flow != remainingSquares.Length)
+                continue;
+
+            var assignment = new Dictionary<int, char>
+            {
+                [kingSquare] = king
+            };
+            var totalCost = pieceScores[kingSquare].TryGetValue(king, out var kingScore)
+                ? kingScore
+                : 1.0;
+            for (var index = 0; index < remainingSquares.Length; index++)
+            for (var type = 1; type < PieceTypes.Length; type++)
+            {
+                var edge = assignmentEdges[index, type - 1];
+                if (edge is null || edge.Capacity != 0)
+                    continue;
+                var square = remainingSquares[index];
+                var piece = isBottomSide
+                    ? PieceTypes[type]
+                    : char.ToLowerInvariant(PieceTypes[type]);
+                assignment[square] = piece;
+                totalCost += pieceScores[square].TryGetValue(piece, out var score)
+                    ? score
+                    : 1.0;
+            }
+
+            if (totalCost >= bestCost)
+                continue;
+            bestCost = totalCost;
+            bestAssignment = assignment;
         }
+
+        if (bestAssignment is null)
+            return false;
+        foreach (var (square, piece) in bestAssignment)
+            board[square] = piece;
+        return true;
     }
 
     private static void AssignBestVisualPieceTypes(

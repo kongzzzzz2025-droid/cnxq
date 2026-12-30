@@ -1149,6 +1149,24 @@ internal static class Program
                 "红帅与黑将同列且中间无棋子（将帅照面）。" ||
             !facingKingSquares.SetEquals(new[] { 4, 85 }))
             throw new InvalidOperationException("The validator did not identify facing kings precisely.");
+        var missingKingAndInvalidAdvisor = MinimalPosition();
+        missingKingAndInvalidAdvisor[86] = '\0';
+        missingKingAndInvalidAdvisor[0] = 'A';
+        if (XiangqiEngine.GetPositionValidationError(
+                missingKingAndInvalidAdvisor, out var prematurePieceErrors) != "缺少红帅。" ||
+            prematurePieceErrors.Count != 0)
+            throw new InvalidOperationException(
+                "Piece legality was evaluated before confirming that both kings exist.");
+        var misplacedKingAndInvalidAdvisor = MinimalPosition();
+        misplacedKingAndInvalidAdvisor[86] = '\0';
+        misplacedKingAndInvalidAdvisor[0] = 'K';
+        misplacedKingAndInvalidAdvisor[1] = 'A';
+        if (XiangqiEngine.GetPositionValidationError(
+                misplacedKingAndInvalidAdvisor, out var misplacedKingSquares) is not
+                "红帅位于九宫外（第 a9 格）。" ||
+            !misplacedKingSquares.SetEquals(new[] { 0 }))
+            throw new InvalidOperationException(
+                "Piece legality was evaluated before confirming that each king is in its palace.");
         var advisorOutsideItsReachablePoints = MinimalPosition();
         advisorOutsideItsReachablePoints[75] = 'A';
         if (XiangqiEngine.GetPositionValidationError(
@@ -1173,6 +1191,49 @@ internal static class Program
                     .Count(square => XiangqiPieceRules.IsValidSquare(piece, square)) != expectedSquares)
                 throw new InvalidOperationException(
                     $"The {piece} placement rule did not expose exactly {expectedSquares} reachable points.");
+        var missingRedKing = new char[90];
+        missingRedKing[3] = 'k';
+        missingRedKing[20] = 'H';
+        missingRedKing[21] = 'H';
+        missingRedKing[40] = 'H';
+        var ambiguousHorseScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [20] = new() { ['H'] = 0.0, ['C'] = 0.9 },
+            [21] = new() { ['H'] = 0.0, ['C'] = 0.9 },
+            [40] = new() { ['H'] = 0.0, ['C'] = 0.1 }
+        };
+        BoardVision.AssignPieceTypes(missingRedKing, ambiguousHorseScores);
+        if (missingRedKing[40] != 'H')
+            throw new InvalidOperationException(
+                "Piece-count constraints changed a horse identity before both legal kings were found.");
+
+        var visualHorseAtKingSquare = MinimalPosition();
+        visualHorseAtKingSquare[86] = 'H';
+        visualHorseAtKingSquare[40] = 'H';
+        var kingCandidateScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [3] = new() { ['k'] = 0.0 },
+            [40] = new() { ['H'] = 0.0 },
+            [86] = new() { ['H'] = 0.0, ['K'] = 0.3 }
+        };
+        BoardVision.AssignPieceTypes(visualHorseAtKingSquare, kingCandidateScores);
+        if (visualHorseAtKingSquare[86] != 'K')
+            throw new InvalidOperationException(
+                "A palace king candidate was not reserved before assigning other piece identities.");
+
+        var misplacedElephantCandidate = MinimalPosition();
+        misplacedElephantCandidate[72] = 'E';
+        BoardVision.AssignPieceTypes(
+            misplacedElephantCandidate,
+            new Dictionary<int, Dictionary<char, double>>
+            {
+                [3] = new() { ['k'] = 0.0 },
+                [72] = new() { ['E'] = 0.0, ['H'] = 0.1 },
+                [86] = new() { ['K'] = 0.0 }
+            });
+        if (misplacedElephantCandidate[72] != 'H')
+            throw new InvalidOperationException(
+                "A piece type that cannot legally occupy its square was assigned by the global matcher.");
         if (!MainWindow.CanAutoConfirmInitialBoard(board, Array.Empty<int>()) ||
             MainWindow.CanAutoConfirmInitialBoard(board, new[] { 4 }) ||
             MainWindow.CanAutoConfirmInitialBoard(new char[90], Array.Empty<int>()))

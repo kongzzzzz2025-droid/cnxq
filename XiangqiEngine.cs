@@ -200,6 +200,63 @@ internal sealed class XiangqiEngine
         if (position.Length != 90)
             return "棋盘必须包含 90 个交叉点。";
 
+        var redKings = Enumerable.Range(0, position.Length)
+            .Where(square => position[square] == 'K')
+            .ToArray();
+        if (redKings.Length != 1)
+        {
+            if (redKings.Length > 1)
+                foreach (var square in redKings)
+                    invalidSquares?.Add(square);
+            return redKings.Length == 0 ? "缺少红帅。" : "红帅数量不为 1。";
+        }
+
+        var blackKings = Enumerable.Range(0, position.Length)
+            .Where(square => position[square] == 'k')
+            .ToArray();
+        if (blackKings.Length != 1)
+        {
+            if (blackKings.Length > 1)
+                foreach (var square in blackKings)
+                    invalidSquares?.Add(square);
+            return blackKings.Length == 0 ? "缺少黑将。" : "黑将数量不为 1。";
+        }
+
+        var upperKing = redKings[0];
+        var lowerKing = blackKings[0];
+        if (!XiangqiPieceRules.IsValidSquare('K', upperKing))
+        {
+            invalidSquares?.Add(upperKing);
+            return $"红帅位于九宫外（第 {SquareCoordinate(upperKing)} 格）。";
+        }
+        if (!XiangqiPieceRules.IsValidSquare('k', lowerKing))
+        {
+            invalidSquares?.Add(lowerKing);
+            return $"黑将位于九宫外（第 {SquareCoordinate(lowerKing)} 格）。";
+        }
+
+        if (upperKing % 9 == lowerKing % 9)
+        {
+            var kingsFace = true;
+            for (var square = Math.Min(upperKing, lowerKing) + 9;
+                 square < Math.Max(upperKing, lowerKing);
+                 square += 9)
+            {
+                if (position[square] != '\0')
+                {
+                    kingsFace = false;
+                    break;
+                }
+            }
+
+            if (kingsFace)
+            {
+                invalidSquares?.Add(upperKing);
+                invalidSquares?.Add(lowerKing);
+                return "红帅与黑将同列且中间无棋子（将帅照面）。";
+            }
+        }
+
         var counts = new int[2, 8];
         string? firstError = null;
         string? RecordError(string message, int square = -1)
@@ -277,59 +334,7 @@ internal sealed class XiangqiEngine
             }
         }
 
-        if (counts[0, 1] != 1)
-        {
-            var error = RecordError(counts[0, 1] == 0 ? "缺少红帅。" : "红帅数量不为 1。");
-            if (error is not null) return error;
-            if (counts[0, 1] > 1)
-                AddAllPiecesOfType(position, 'K', invalidSquares);
-        }
-        if (counts[1, 1] != 1)
-        {
-            var error = RecordError(counts[1, 1] == 0 ? "缺少黑将。" : "黑将数量不为 1。");
-            if (error is not null) return error;
-            if (counts[1, 1] > 1)
-                AddAllPiecesOfType(position, 'k', invalidSquares);
-        }
-
-        if (counts[0, 1] == 1 && counts[1, 1] == 1)
-        {
-            var upperKing = Array.IndexOf(position, 'K');
-            var lowerKing = Array.IndexOf(position, 'k');
-            if (upperKing % 9 == lowerKing % 9)
-            {
-                var kingsFace = true;
-                for (var square = Math.Min(upperKing, lowerKing) + 9;
-                     square < Math.Max(upperKing, lowerKing);
-                     square += 9)
-                {
-                    if (position[square] != '\0')
-                    {
-                        kingsFace = false;
-                        break;
-                    }
-                }
-
-                if (kingsFace)
-                {
-                    var error = RecordError(
-                        "红帅与黑将同列且中间无棋子（将帅照面）。",
-                        upperKing);
-                    if (error is not null) return error;
-                    invalidSquares?.Add(lowerKing);
-                }
-            }
-        }
-
         return firstError;
-    }
-
-    private static void AddAllPiecesOfType(char[] position, char piece, HashSet<int>? squares)
-    {
-        if (squares is null) return;
-        for (var square = 0; square < position.Length; square++)
-            if (position[square] == piece)
-                squares.Add(square);
     }
 
     private static string PieceSideName(int side) => side == 0 ? "红方" : "黑方";
