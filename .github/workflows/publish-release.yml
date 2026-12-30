@@ -1,9 +1,6 @@
-name: Publish release
+name: Validate release package
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       version:
@@ -24,17 +21,15 @@ on:
 permissions: {}
 
 concurrency:
-  group: publish-release
+  group: release-validation
   cancel-in-progress: false
 
 jobs:
-  publish:
+  validate:
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
+      contents: read
     steps:
       - name: Check out source
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -46,7 +41,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Test, package, and publish
+      - name: Test and package
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -56,37 +51,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_VERSION
           $releaseNotes = $env:RELEASE_NOTES
-          if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            $tagMatch = [Regex]::Match(
-              $env:GITHUB_REF,
-              '^refs/tags/v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
-            )
-            if (-not $tagMatch.Success) {
-              throw 'Release tags must use vMAJOR.MINOR.PATCH.'
-            }
-            $version = $tagMatch.Groups['version'].Value
-            $tag = "v$version"
-            $tagNotes = git for-each-ref "--format=%(contents)" "refs/tags/$tag"
-            if ($LASTEXITCODE -ne 0) {
-              throw 'Could not read the annotated release tag message.'
-            }
-            $releaseNotes = ($tagNotes -join [Environment]::NewLine).Trim()
-            $tagCommit = git rev-parse "refs/tags/$tag^{commit}"
-            if ($LASTEXITCODE -ne 0) {
-              throw 'Could not resolve the release tag commit.'
-            }
-            $mainCommit = git rev-parse 'origin/main'
-            if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $mainCommit) {
-              throw 'Release tags must point to the current main commit.'
-            }
-          }
-          elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            if ($env:GITHUB_REF -ne 'refs/heads/main') {
-              throw 'Run release publishing from the main branch.'
-            }
-          }
-          else {
-            throw "Unsupported release trigger: $env:GITHUB_EVENT_NAME"
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Run release validation from the main branch.'
           }
 
           if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
@@ -122,14 +88,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "The release build failed with exit code $LASTEXITCODE."
           }
-
-          $publishArguments = @{
-            TargetBranch = 'main'
-          }
-          if ($bootstrap) {
-            $publishArguments.PublishBootstrapInstaller = $true
-          }
-          & '.\release\Publish-Release.ps1' @publishArguments
-          if ($LASTEXITCODE -ne 0) {
-            throw "GitHub Release publishing failed with exit code $LASTEXITCODE."
-          }
+          Write-Output 'Release package validation succeeded; publish locally with release\Publish-Release.ps1.'
