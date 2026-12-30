@@ -57,10 +57,14 @@ jobs:
           $version = $env:RELEASE_VERSION
           $releaseNotes = $env:RELEASE_NOTES
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            if ($env:GITHUB_REF -notmatch '^refs/tags/v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$') {
+            $tagMatch = [Regex]::Match(
+              $env:GITHUB_REF,
+              '^refs/tags/v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
+            )
+            if (-not $tagMatch.Success) {
               throw 'Release tags must use vMAJOR.MINOR.PATCH.'
             }
-            $version = $Matches.version
+            $version = $tagMatch.Groups['version'].Value
             $tag = "v$version"
             $tagNotes = git for-each-ref "--format=%(contents)" "refs/tags/$tag"
             if ($LASTEXITCODE -ne 0) {
