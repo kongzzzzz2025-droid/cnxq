@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
-    <Version>1.0.55</Version>
+    <Version>1.0.56</Version>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
@@ -18,8 +18,10 @@
     <Compile Remove="Tests\**\*.cs" />
     <Compile Remove="release\Updater\**\*.cs" />
     <InternalsVisibleTo Include="ChinaChessAssistant.Tests" />
-    <EmbeddedResource Include="Assets\PieceSamples\*.png" />
     <Resource Include="Assets\ChinaChessAssistant.ico" />
+    <EmbeddedResource Include="mp\basic1.png;mp\basic2.png">
+      <LogicalName>ChinaChessAssistant.Assets.BoardSamples.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>
     <Content Include="ThirdParty\Pikafish\pikafish.exe">
@@ -34,5 +36,10 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="TesseractOCR" Version="5.5.2" />
+    <PackageReference Include="TesseractOCR.Languages.Best.ChineseSimplified" Version="1.0.0" />
+    <PackageReference Include="TesseractOCR.Languages.Best.ChineseTraditional" Version="1.0.0" />
   </ItemGroup>
 </Project>

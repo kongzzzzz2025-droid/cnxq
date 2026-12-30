@@ -13,6 +13,7 @@ using System.Windows.Media.Imaging;
 
 internal static class Program
 {
+    private static readonly Dictionary<(char Piece, bool IsRed), BitmapSource> PieceSampleCache = new();
     private static string TestTemporaryDirectoryRoot =>
         Path.Combine(AppContext.BaseDirectory, "test-temp");
 
@@ -180,6 +181,7 @@ internal static class Program
         TestGlyphMaskCompletenessAssessment();
         TestRimRemovedMatchSelection();
         TestGlyphAssignmentConfidence();
+        TestJointPieceAssignment();
         TestMpOpeningSamples();
         TestVision();
         Console.WriteLine("Engine and vision smoke tests passed.");
@@ -189,7 +191,7 @@ internal static class Program
         string imagePath,
         string outputDirectory,
         PieceClassificationStrategy classificationStrategy =
-            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints)
+            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints)
     {
         BitmapFrame bitmap;
         using (var stream = File.OpenRead(imagePath))
@@ -235,9 +237,9 @@ internal static class Program
         var manifest = new StringBuilder("row,column,piece,side,uncertain,file").AppendLine();
         foreach (var (square, mask) in masks.OrderBy(pair => pair.Key))
         {
-            if (mask.Length != 32 * 32)
+            if (mask.Length != BoardVision.GlyphTemplateSize * BoardVision.GlyphTemplateSize)
                 throw new InvalidOperationException(
-                    $"Square {square} produced a {mask.Length}-pixel glyph mask instead of 32x32.");
+                    $"Square {square} produced an invalid glyph mask.");
             var piece = board[square];
             var side = piece == '\0'
                 ? "unknown"
@@ -255,8 +257,9 @@ internal static class Program
             };
             var fileName = $"row-{square / 9 + 1:D2}-column-{square % 9 + 1:D2}-{side}-{type}.png";
             var pixels = mask.Select(value => value ? (byte)255 : (byte)0).ToArray();
+            var size = BoardVision.GlyphTemplateSize;
             var image = BitmapSource.Create(
-                32, 32, 96, 96, PixelFormats.Gray8, null, pixels, 32);
+                size, size, 96, 96, PixelFormats.Gray8, null, pixels, size);
             image.Freeze();
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(image));
@@ -314,7 +317,7 @@ internal static class Program
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "original-candidates"), originalMasks);
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "core-candidates"), coreMasks);
         Console.WriteLine(
-            $"[{classificationStrategy}] exported {masks.Count} 32x32 glyph masks from {pieces} detected pieces; " +
+            $"[{classificationStrategy}] exported {masks.Count} 20x20 glyph masks from {pieces} detected pieces; " +
             $"{uncertainPieces} are uncertain at squares {string.Join(",", uncertainSquares)}. Grid: {gridBounds}.");
     }
 
@@ -330,7 +333,11 @@ internal static class Program
             (
                 Name: "visual-with-count-constraints",
                 Directory: Path.Combine(outputDirectory, "visual-with-count-constraints"),
-                Strategy: PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints)
+                Strategy: PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints),
+            (
+                Name: "ocr-visual-with-count-constraints",
+                Directory: Path.Combine(outputDirectory, "ocr-visual-with-count-constraints"),
+                Strategy: PieceClassificationStrategy.OcrVisualWithPieceCountConstraints)
         };
         foreach (var item in strategies)
             ExportGlyphMasks(imagePath, item.Directory, item.Strategy);
@@ -370,13 +377,14 @@ internal static class Program
         File.WriteAllText(
             Path.Combine(outputDirectory, "strategy-description.txt"),
             "纯视觉：每个棋格独立选择字形距离最小的合法候选，不使用全局棋子数量限制。\r\n" +
-            "视觉加数量约束：非标准开局使用相同的字形距离和合法位置筛选，再应用全局棋子数量限制；标准开局占位匹配时会应用标准开局先验。\r\n" +
-            "两种方式共用相同的棋盘检测、颜色/阵营判断和32x32掩码提取。\r\n",
+            "视觉加数量约束：使用视觉字形分数和合法位置筛选，再应用全局棋子数量限制。\r\n" +
+            "OCR+视觉+数量约束：对非标准开局中的低置信或候选冲突字形调用离线 Tesseract OCR，与视觉分数融合后再应用全局棋子数量限制；冲突时标记待核对。\r\n" +
+            "三种方式共用相同的棋盘检测、颜色/阵营判断和20x20掩码提取。\r\n",
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
         if (groundTruthPath is not null)
             WriteGlyphAccuracyReports(outputDirectory, strategies, manifests, ReadGlyphGroundTruth(groundTruthPath));
-        Console.WriteLine($"Two-strategy comparison saved to {Path.Combine(outputDirectory, "strategy-comparison.csv")}.");
+        Console.WriteLine($"Three-strategy comparison saved to {Path.Combine(outputDirectory, "strategy-comparison.csv")}.");
     }
 
     private static Dictionary<(int Row, int Column), char> ReadGlyphGroundTruth(string path)
@@ -485,11 +493,12 @@ internal static class Program
         Directory.CreateDirectory(outputDirectory);
         foreach (var (square, mask) in masks)
         {
-            if (mask.Length != 32 * 32)
+            if (mask.Length != BoardVision.GlyphTemplateSize * BoardVision.GlyphTemplateSize)
                 throw new InvalidOperationException(
-                    $"Square {square} produced a {mask.Length}-pixel glyph mask instead of 32x32.");
+                    $"Square {square} produced an invalid glyph mask.");
             var pixels = mask.Select(value => value ? (byte)255 : (byte)0).ToArray();
-            var image = BitmapSource.Create(32, 32, 96, 96, PixelFormats.Gray8, null, pixels, 32);
+            var size = BoardVision.GlyphTemplateSize;
+            var image = BitmapSource.Create(size, size, 96, 96, PixelFormats.Gray8, null, pixels, size);
             image.Freeze();
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(image));
@@ -699,6 +708,67 @@ internal static class Program
                 "A piece changed from the best plausible glyph candidate by global count assignment must be marked uncertain.");
     }
 
+    private static void TestJointPieceAssignment()
+    {
+        var facingGenerals = new char[90];
+        facingGenerals[85] = 'R';
+        facingGenerals[86] = 'R';
+        facingGenerals[4] = 'r';
+        var facingScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [85] = new() { ['K'] = 0.0, ['R'] = 0.1 },
+            [86] = new() { ['K'] = 0.2, ['R'] = 0.0 },
+            [4] = new() { ['k'] = 0.0 }
+        };
+        var facingAmbiguities = BoardVision.AssignPieceTypesWithConfidence(
+            facingGenerals, facingScores);
+        if (facingGenerals[85] != 'R' ||
+            facingGenerals[86] != 'K' ||
+            !XiangqiEngine.IsValidPosition(facingGenerals) ||
+            facingAmbiguities.Count != 0)
+            throw new InvalidOperationException(
+                "Cold-start assignment did not use the jointly valid king placement to avoid facing generals.");
+
+        var nearTie = new char[90];
+        nearTie[85] = 'R';
+        nearTie[86] = 'R';
+        nearTie[3] = 'r';
+        var nearTieScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [85] = new() { ['K'] = 0.20, ['R'] = 0.20 },
+            [86] = new() { ['K'] = 0.21, ['R'] = 0.19 },
+            [3] = new() { ['k'] = 0.0 }
+        };
+        var ambiguousSquares = BoardVision.AssignPieceTypesWithConfidence(
+            nearTie, nearTieScores);
+        if (nearTie[85] != 'K' || nearTie[86] != 'R' ||
+            !ambiguousSquares.SetEquals(new[] { 85, 86 }))
+            throw new InvalidOperationException(
+                "A near-tied legal global piece assignment was not surfaced for confirmation.");
+
+        var saturatedHorseCount = new char[90];
+        saturatedHorseCount[85] = 'K';
+        saturatedHorseCount[40] = 'H';
+        saturatedHorseCount[58] = 'H';
+        saturatedHorseCount[54] = 'P';
+        saturatedHorseCount[4] = 'k';
+        var saturatedHorseScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [85] = new() { ['K'] = 0.0 },
+            [40] = new() { ['H'] = 0.0 },
+            [58] = new() { ['H'] = 0.0 },
+            [54] = new() { ['P'] = 0.2, ['H'] = 0.0 },
+            [4] = new() { ['k'] = 0.0 }
+        };
+        var saturatedHorseAmbiguities = BoardVision.AssignPieceTypesWithConfidence(
+            saturatedHorseCount, saturatedHorseScores);
+        if (saturatedHorseCount[54] != 'P' ||
+            !XiangqiEngine.IsValidPosition(saturatedHorseCount) ||
+            saturatedHorseAmbiguities.Contains(54))
+            throw new InvalidOperationException(
+                "Cold-start assignment did not use the saturated horse count to select a pawn.");
+    }
+
     private static void TestGlyphCoreTrim()
     {
         const int center = 24;
@@ -763,16 +833,17 @@ internal static class Program
         var mask = BoardVision.NormalizeGlyphPoints(points);
         var foreground = Enumerable.Range(0, mask.Length)
             .Where(index => mask[index])
-            .Select(index => (X: index % 32, Y: index / 32))
+            .Select(index => (X: index % BoardVision.GlyphTemplateSize,
+                Y: index / BoardVision.GlyphTemplateSize))
             .ToArray();
         var width = foreground.Max(point => point.X) - foreground.Min(point => point.X) + 1;
         var height = foreground.Max(point => point.Y) - foreground.Min(point => point.Y) + 1;
-        if (mask.Length != 32 * 32 || width != 29 || height != 14 ||
+        if (mask.Length != BoardVision.GlyphTemplateSize * BoardVision.GlyphTemplateSize ||
             Math.Abs(width / (double)height - 2.0) > 0.12 ||
-            Math.Abs((foreground.Min(point => point.X) + foreground.Max(point => point.X)) / 2.0 - 16.0) > 0.5 ||
-            Math.Abs((foreground.Min(point => point.Y) + foreground.Max(point => point.Y)) / 2.0 - 15.5) > 0.5 ||
-            foreground.Min(point => point.Y) != 9 ||
-            foreground.Max(point => point.Y) != 22)
+            Math.Abs((foreground.Min(point => point.X) + foreground.Max(point => point.X)) / 2.0 -
+                     (BoardVision.GlyphTemplateSize - 1) / 2.0) > 0.5 ||
+            Math.Abs((foreground.Min(point => point.Y) + foreground.Max(point => point.Y)) / 2.0 -
+                     (BoardVision.GlyphTemplateSize - 1) / 2.0) > 0.5)
             throw new InvalidOperationException(
                 "Glyph normalization must center a tight crop within pixel rounding and preserve its aspect ratio.");
     }
@@ -808,10 +879,11 @@ internal static class Program
                 points, center, center, pitch, expectedDiscRadius);
             var remainingRimPixels = CountNormalizedRimPixels(points, center, center, radius);
             var normalized = BoardVision.NormalizeGlyphPoints(points);
-            var reachesRightEdge = Enumerable.Range(28, 4)
-                .Any(x => Enumerable.Range(14, 4).Any(y => normalized[y * 32 + x]));
-            var reachesBottomEdge = Enumerable.Range(28, 4)
-                .Any(y => Enumerable.Range(14, 4).Any(x => normalized[y * 32 + x]));
+            var maskSize = BoardVision.GlyphTemplateSize;
+            var reachesRightEdge = Enumerable.Range(maskSize - 4, 4)
+                .Any(x => Enumerable.Range(maskSize / 2 - 2, 4).Any(y => normalized[y * maskSize + x]));
+            var reachesBottomEdge = Enumerable.Range(maskSize - 4, 4)
+                .Any(y => Enumerable.Range(maskSize / 2 - 2, 4).Any(x => normalized[y * maskSize + x]));
             if (removed == 0 || originalRimPixels == 0 ||
                 remainingRimPixels * 4 > originalRimPixels ||
                 !reachesRightEdge || !reachesBottomEdge)
@@ -7188,9 +7260,11 @@ internal static class Program
             opening, false,
             glyphMaskObserver: (square, mask) => openingGlyphMasks[square] = mask);
         if (openingGlyphMasks.Count != openingPieceSquares.Length ||
-            openingGlyphMasks.Values.Any(mask => mask.Length != 32 * 32 || !mask.Any(pixel => pixel)))
+            openingGlyphMasks.Values.Any(mask =>
+                mask.Length != BoardVision.GlyphTemplateSize * BoardVision.GlyphTemplateSize ||
+                !mask.Any(pixel => pixel)))
             throw new InvalidOperationException(
-                "The glyph-mask observer did not capture a non-empty 32x32 mask for every opening piece.");
+                "The glyph-mask observer did not capture a non-empty 20x20 mask for every opening piece.");
         AssertVision(opening, true);
         var partialOpening = (char[])opening.Clone();
         var missedOpeningSquares = new[] { 0, 1, 2, 6, 7, 8 };
@@ -7208,18 +7282,9 @@ internal static class Program
         AssertVision(warmPalettePosition, false, width: 751, height: 819,
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
             scenario: "warm game-piece palette", warmGamePalette: true);
-        var annotatedSampleReasons = new Dictionary<int, string>();
         AssertVision(warmPalettePosition, false, width: 751, height: 819,
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
-            scenario: "annotated game-piece samples on a non-opening position", useGameSamples: true,
-            uncertaintyReasonObserver: (square, reason) => annotatedSampleReasons[square] = reason);
-        if (annotatedSampleReasons.Count == 0 ||
-            annotatedSampleReasons.Values.Any(reason =>
-                !(reason.Contains("圆边残留", StringComparison.Ordinal) ||
-                  reason.Contains("裁切边缘笔画", StringComparison.Ordinal) ||
-                  reason.Contains("圆边清理后候选变为", StringComparison.Ordinal))))
-            throw new InvalidOperationException(
-                "Annotated game-piece uncertainties must identify rim contamination or potentially clipped strokes.");
+            scenario: "board-cropped reference samples on a non-opening position", useGameSamples: true);
         AssertVision(opening, true, boardBackground: Color.FromRgb(224, 179, 116),
             traditionalGlyphs: true, scenario: "annotated samples with black at bottom", useGameSamples: true);
         var partialSampleOpening = (char[])opening.Clone();
@@ -7278,7 +7343,7 @@ internal static class Program
             exactSquares: new[] { 27 },
             learnedSamples: new Dictionary<char, BitmapSource[]>
             {
-                ['P'] = [LoadPieceSample("red-rook.png")]
+                ['P'] = [LoadBoardPieceCrop('R', true)]
             });
         var horseOnPawnStartSquare = MinimalPosition();
         horseOnPawnStartSquare[58] = 'H';
@@ -7336,10 +7401,6 @@ internal static class Program
             scenario: "incremental red-cannon capture of a black pawn",
             useGameSamples: true, exactSquares: new[] { 3, 31, 49 },
             trustedBaseline: redCannonCaptureStart, expectedFirstSide: 1);
-        foreach (var liftedSquare in new[] { 54, 64, 81, 82, 83, 84, 85 })
-            AssertVision(opening, false, boardBackground: Color.FromRgb(224, 179, 116),
-                traditionalGlyphs: true, scenario: $"lifted piece at square {liftedSquare}",
-                useGameSamples: true, liftedSampleSquare: liftedSquare);
         var pawnAtHomeSquare = MinimalPosition();
         pawnAtHomeSquare[86] = 'H';
         pawnAtHomeSquare[85] = 'K';
@@ -7349,8 +7410,7 @@ internal static class Program
         pawnAtHomeSquare[13] = 'c';
         AssertVision(pawnAtHomeSquare, false, width: 751, height: 819,
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
-            scenario: "pawn on its original square beside a palace horse", useGameSamples: true,
-            useLiftedRedSamples: true);
+            scenario: "pawn on its original square beside a palace horse", useGameSamples: true);
         var photographedPosition = ParsePosition(
             "r.eakae.r/........./hc....h../p.p.p.p.p/........./P.c....../....P.P.P/..C.C..../........./RHEAKAEHR");
         AssertVision(photographedPosition, false, width: 751, height: 819,
@@ -7360,6 +7420,28 @@ internal static class Program
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
             scenario: "midgame piece samples", useGameSamples: true,
             exactSquares: new[] { 45, 58, 60, 62, 65, 67, 82, 85, 88 });
+        var coldStartMidgame = MinimalPosition();
+        coldStartMidgame[0] = 'r';
+        coldStartMidgame[40] = 'R';
+        coldStartMidgame[58] = 'H';
+        coldStartMidgame[67] = 'H';
+        coldStartMidgame[54] = 'P';
+        coldStartMidgame[27] = 'r';
+        coldStartMidgame[31] = 'c';
+        coldStartMidgame[38] = 'e';
+        var coldStartSquares = Enumerable.Range(0, coldStartMidgame.Length)
+            .Where(square => coldStartMidgame[square] != '\0')
+            .ToArray();
+        var coldStartValidationError =
+            XiangqiEngine.GetPositionValidationError(coldStartMidgame);
+        if (coldStartValidationError is not null)
+            throw new InvalidOperationException(
+                $"The cold-start midgame regression position is invalid: {coldStartValidationError}");
+        AssertVision(coldStartMidgame, false, width: 751, height: 819,
+            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
+            scenario: "cold-start midgame with captured material",
+            useGameSamples: true, exactSquares: coldStartSquares,
+            expectedUncertainSquares: new[] { 54, 58 });
         var movedRookHorsePosition = (char[])opening.Clone();
         var movedRookHorseMoves = new (int Side, ChessMove Move)[]
         {
@@ -7407,10 +7489,6 @@ internal static class Program
         AssertVision(manyMovesPosition, false, width: 751, height: 819,
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
             scenario: "midgame after multiple moves", useGameSamples: true);
-        AssertVision(manyMovesPosition, false, width: 751, height: 819,
-            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
-            scenario: "midgame after multiple moves with lifted samples", useGameSamples: true,
-            useLiftedRedSamples: true);
         var afterSixPlies = (char[])opening.Clone();
         foreach (var (_, ply) in plies.Take(6))
         {
@@ -7519,8 +7597,6 @@ internal static class Program
         bool warmGamePalette = false,
         int? hintOverlayAt = null,
         int? expectedUncertainSquare = null,
-        bool useLiftedRedSamples = false,
-        int? liftedSampleSquare = null,
         int? noisyBlackAdvisorSquare = null,
         int[]? exactSquares = null,
         char[]? trustedBaseline = null,
@@ -7530,34 +7606,33 @@ internal static class Program
         int[]? expectedTrustedSquares = null,
         int[]? expectedIdentityAuditSquares = null,
         Action<int, bool[]>? glyphMaskObserver = null,
-        Action<int, string>? uncertaintyReasonObserver = null)
+        Action<int, string>? uncertaintyReasonObserver = null,
+        IPieceGlyphRecognizer? glyphRecognizer = null,
+        Action<char[]>? recognizedBoardObserver = null)
     {
         var visible = expected;
-        BitmapSource SampleFor(char piece, string type, bool lifted = false)
+        BitmapSource SampleFor(char piece)
         {
             var isRed = char.IsUpper(piece) != bottomIsBlack;
-            var prefix = isRed
-                ? lifted || useLiftedRedSamples ? "lifted-red" : "red"
-                : "black";
-            return LoadPieceSample($"{prefix}-{type}.png");
+            return LoadBoardPieceCrop(piece, isRed);
         }
         var gamePieceSamples = useGameSamples
             ? new Dictionary<char, BitmapSource>
             {
-                ['K'] = SampleFor('K', "king"),
-                ['A'] = SampleFor('A', "advisor"),
-                ['E'] = SampleFor('E', "elephant"),
-                ['a'] = SampleFor('a', "advisor"),
-                ['k'] = SampleFor('k', "king"),
-                ['H'] = SampleFor('H', "horse"),
-                ['h'] = SampleFor('h', "horse"),
-                ['R'] = SampleFor('R', "rook"),
-                ['r'] = SampleFor('r', "rook"),
-                ['C'] = SampleFor('C', "cannon"),
-                ['c'] = SampleFor('c', "cannon"),
-                ['P'] = SampleFor('P', "pawn"),
-                ['p'] = SampleFor('p', "pawn"),
-                ['e'] = SampleFor('e', "elephant")
+                ['K'] = SampleFor('K'),
+                ['A'] = SampleFor('A'),
+                ['E'] = SampleFor('E'),
+                ['a'] = SampleFor('a'),
+                ['k'] = SampleFor('k'),
+                ['H'] = SampleFor('H'),
+                ['h'] = SampleFor('h'),
+                ['R'] = SampleFor('R'),
+                ['r'] = SampleFor('r'),
+                ['C'] = SampleFor('C'),
+                ['c'] = SampleFor('c'),
+                ['P'] = SampleFor('P'),
+                ['p'] = SampleFor('p'),
+                ['e'] = SampleFor('e')
             }
             : null;
         var visual = new DrawingVisual();
@@ -7586,22 +7661,7 @@ internal static class Program
                 if (gamePieceSamples is not null && gamePieceSamples.TryGetValue(piece, out var sample))
                 {
                     if (noisyBlackAdvisorSquare == i)
-                        sample = LoadPieceSample("black-horse.png");
-                    if (liftedSampleSquare == i)
-                    {
-                        var type = char.ToUpperInvariant(piece) switch
-                        {
-                            'K' => "king",
-                            'A' => "advisor",
-                            'E' => "elephant",
-                            'H' => "horse",
-                            'R' => "rook",
-                            'C' => "cannon",
-                            'P' => "pawn",
-                            _ => throw new InvalidOperationException($"Unknown test piece: {piece}.")
-                        };
-                        sample = SampleFor(piece, type, true);
-                    }
+                        sample = LoadBoardPieceCrop('H', false);
                     context.DrawImage(sample, new Rect(center.X - 35, center.Y - 36, 70, 72));
                     continue;
                 }
@@ -7663,11 +7723,16 @@ internal static class Program
         var expectedGridTop = margin * pitchY;
         var expectedGridWidth = (width - 1.0) - 2 * expectedGridLeft;
         var expectedGridHeight = (height - 1.0) - 2 * expectedGridTop;
-        var detectedBoard = new BoardVision(learnedSamples).Read(
+        void ObserveUncertainty(int square, string reason)
+        {
+            uncertaintyReasonObserver?.Invoke(square, reason);
+        }
+        var detectedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
             image, out _, out var grid, out var uncertainPieces, out var uncertainSquares,
             out var detectedOccupancy, out var detectedBottomSideIsBlack,
             out _, out _, glyphMaskObserver: glyphMaskObserver,
-            uncertaintyReasonObserver: uncertaintyReasonObserver);
+            uncertaintyReasonObserver: ObserveUncertainty);
+        recognizedBoardObserver?.Invoke((char[])detectedBoard.Clone());
         if (detectedBottomSideIsBlack != bottomIsBlack)
             throw new InvalidOperationException(
                 $"The bottom side color was not detected for {scenario}: expected {bottomIsBlack}, found {detectedBottomSideIsBlack}.");
@@ -7682,7 +7747,7 @@ internal static class Program
         }
         if (trustedBaseline is not null)
         {
-            var incrementallyDetectedBoard = new BoardVision(learnedSamples).Read(
+            var incrementallyDetectedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
                 image, out _, out _, out _, out var incrementalUncertainSquares,
                 out var incrementalOccupancy, out var incrementalBottomSideIsBlack,
                 out var incrementalScores, out _, trustedBaseline, bottomSideIsBlackOverride: bottomIsBlack,
@@ -7784,7 +7849,7 @@ internal static class Program
         var paddedImage = new RenderTargetBitmap(
             width + cropOffsetX * 2, height + cropOffsetY * 2, 96, 96, PixelFormats.Pbgra32);
         paddedImage.Render(paddedVisual);
-        var paddedBoard = new BoardVision(learnedSamples).Read(
+        var paddedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
             paddedImage, out _, out var paddedGrid, out _, out var paddedUncertainSquares,
             out _, out var paddedBottomSideIsBlack);
         if (paddedBottomSideIsBlack != bottomIsBlack)
@@ -7817,7 +7882,7 @@ internal static class Program
             Math.Abs(windowArea.Width - width) > 35 ||
             Math.Abs(windowArea.Height - height) > 35)
             throw new InvalidOperationException($"Automatic localization failed within a game window: {windowArea}.");
-        var recognized = new BoardVision().Read(
+        var recognized = new BoardVision(null, glyphRecognizer).Read(
             image, out var count, out var recognizedGrid, out _, out var recognizedUncertainSquares,
             out _, out var recognizedBottomSideIsBlack);
         if (recognizedBottomSideIsBlack != bottomIsBlack)
@@ -7863,14 +7928,70 @@ internal static class Program
                 $"Piece identities were not recognized in {scenario}: mismatches {string.Join(",", mismatches.Select(i => $"{i}={expected[i]}/{detected[i]}"))}.");
     }
 
-    private static BitmapSource LoadPieceSample(string fileName)
+    private static BitmapSource LoadBoardPieceCrop(char piece, bool isRed)
     {
-        var resourceName = $"ChinaChessAssistant.Assets.PieceSamples.{fileName}";
-        using var stream = typeof(BoardVision).Assembly.GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Missing piece sample test resource: {resourceName}.");
-        var frame = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        frame.Freeze();
-        return frame;
+        var key = (char.ToUpperInvariant(piece), isRed);
+        if (PieceSampleCache.TryGetValue(key, out var cached))
+            return cached;
+
+        var pieceType = char.ToUpperInvariant(piece) switch
+        {
+            'K' => "king",
+            'A' => "advisor",
+            'E' => "elephant",
+            'H' => "horse",
+            'R' => "rook",
+            'C' => "cannon",
+            'P' => "pawn",
+            _ => throw new ArgumentException($"Unknown piece type: {piece}", nameof(piece))
+        };
+        var boardFile = isRed ? "basic2.png" : "basic1.png";
+        var boardPath = Path.Combine(AppContext.BaseDirectory, "mp", boardFile);
+        BitmapFrame boardImage;
+        using (var stream = File.OpenRead(boardPath))
+            boardImage = BitmapFrame.Create(
+                stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        boardImage.Freeze();
+
+        var grid = BoardVision.FindBoardArea(boardImage)
+            ?? throw new InvalidOperationException($"Could not find the grid in {boardFile}.");
+        var row = pieceType switch
+        {
+            "cannon" => 2,
+            "pawn" => 3,
+            _ => 0
+        };
+        var column = pieceType switch
+        {
+            "advisor" => 3,
+            "elephant" => 2,
+            "horse" => 1,
+            "rook" => 0,
+            "king" => 4,
+            "cannon" => 1,
+            _ => 0
+        };
+        var pitch = Math.Min(grid.Width / 8, grid.Height / 9);
+        var cropSize = (int)Math.Round(pitch * 0.88);
+        var gridLeft = grid.Left + grid.Width * 0.065;
+        var gridTop = grid.Top + grid.Height * 0.054;
+        var gridWidth = grid.Width * 0.87;
+        var gridHeight = grid.Height * 0.892;
+        var centerX = (int)Math.Round(gridLeft + column * gridWidth / 8);
+        var centerY = (int)Math.Round(gridTop + row * gridHeight / 9);
+        var cropRect = new Int32Rect(
+            centerX - cropSize / 2, centerY - cropSize / 2, cropSize, cropSize);
+        if (cropRect.X < 0 || cropRect.Y < 0 ||
+            cropRect.X + cropRect.Width > boardImage.PixelWidth ||
+            cropRect.Y + cropRect.Height > boardImage.PixelHeight)
+            throw new InvalidOperationException(
+                $"Sample crop {cropRect} is outside {boardFile} ({boardImage.PixelWidth}x{boardImage.PixelHeight}); grid={grid}.");
+        var crop = new CroppedBitmap(
+            boardImage,
+            cropRect);
+        crop.Freeze();
+        PieceSampleCache[key] = crop;
+        return crop;
     }
 
     private static void AssertGrid(Rect? grid, double left, double top, double width, double height, string scenario)

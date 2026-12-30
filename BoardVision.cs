@@ -14,7 +14,8 @@ namespace ChinaChessAssistant;
 internal enum PieceClassificationStrategy
 {
     VisualGlyphOnly,
-    VisualGlyphWithPieceCountConstraints
+    VisualGlyphWithPieceCountConstraints,
+    OcrVisualWithPieceCountConstraints
 }
 
 internal sealed class BoardVision
@@ -53,7 +54,7 @@ internal sealed class BoardVision
 
     private static readonly char[] PieceTypes = ['K', 'A', 'E', 'H', 'R', 'C', 'P'];
     private static readonly int[] PieceLimits = [1, 2, 2, 2, 2, 2, 5];
-    private const int GlyphTemplateSize = 32;
+    internal const int GlyphTemplateSize = GlyphPreprocessor.Size;
     private const double FontTemplateNormalizationExtent = GlyphTemplateSize * 0.9;
     private const double GlyphNormalizationExtent = GlyphTemplateSize * 0.95;
     private const int MinimumGlyphForegroundPoints = 8;
@@ -92,14 +93,11 @@ internal sealed class BoardVision
         ['将'] = 'k', ['將'] = 'k', ['士'] = 'a', ['象'] = 'e', ['马'] = 'h', ['馬'] = 'h',
         ['车'] = 'r', ['車'] = 'r', ['炮'] = 'c', ['砲'] = 'c', ['卒'] = 'p'
     }.ToFrozenDictionary();
-    private static readonly FrozenDictionary<(char Glyph, bool IsRed), bool[]> PieceSampleTemplates =
-        CreatePieceSampleTemplates().ToFrozenDictionary();
-    private static readonly FrozenDictionary<(char Glyph, bool IsRed), bool[]> LiftedPieceSampleTemplates =
-        CreateLiftedPieceSampleTemplates().ToFrozenDictionary();
     private static readonly Lazy<FrozenDictionary<char, bool[][]>> BaseTemplates =
         new(CreateBaseTemplates);
     private readonly FrozenDictionary<char, bool[][]> templates;
     private readonly Dictionary<(char Glyph, bool IsRed), bool[][]> learnedSampleTemplates;
+    private readonly IPieceGlyphRecognizer? glyphRecognizer;
     internal readonly record struct DiscRim(
         double Radius, double CenterOffsetX, double CenterOffsetY, int Coverage, bool Found);
     private readonly record struct ForegroundPixels(
@@ -119,8 +117,16 @@ internal sealed class BoardVision
         bool HasCircularRimResidual);
 
     public BoardVision(IReadOnlyDictionary<char, BitmapSource[]>? learnedSamples = null)
+        : this(learnedSamples, PieceGlyphOcr.Instance)
+    {
+    }
+
+    internal BoardVision(
+        IReadOnlyDictionary<char, BitmapSource[]>? learnedSamples,
+        IPieceGlyphRecognizer? glyphRecognizer)
     {
         templates = BaseTemplates.Value;
+        this.glyphRecognizer = glyphRecognizer;
         learnedSampleTemplates = new Dictionary<(char Glyph, bool IsRed), bool[][]>();
         if (learnedSamples is null)
             return;
@@ -293,16 +299,20 @@ internal sealed class BoardVision
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, bool[], bool[], bool[]>? glyphMaskCandidatesObserver = null,
         PieceClassificationStrategy classificationStrategy =
-            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints,
+            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints,
         Action<int, string, string>? glyphQualityObserver = null,
-        Action<int, string>? uncertaintyReasonObserver = null)
+        Action<int, string>? uncertaintyReasonObserver = null,
+        Action<int, PieceGlyphRecognition, char>? glyphOcrObserver = null)
     {
         var usePieceCountConstraints = classificationStrategy switch
         {
             PieceClassificationStrategy.VisualGlyphOnly => false,
-            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints => true,
+            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints or
+                PieceClassificationStrategy.OcrVisualWithPieceCountConstraints => true,
             _ => throw new ArgumentOutOfRangeException(nameof(classificationStrategy))
         };
+        var useOcr = classificationStrategy ==
+            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints;
         classificationScores = new Dictionary<int, Dictionary<char, double>>();
         sideOrientationIsReliable = false;
         var image = bitmap.Format == PixelFormats.Bgra32
@@ -541,25 +551,21 @@ internal sealed class BoardVision
                 : StandardGlyphMatchThreshold;
             var glyphCenter = Math.Max(5, (int)Math.Ceiling(glyphRadius));
             var rimRemovedGlyph = MatchGlyph(
-                glyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed,
-                rim.Radius >= referenceRadius + 0.03, glyphThreshold,
+                glyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed, glyphThreshold,
                 glyphCenter, glyphCenter, minPitch, rim.Radius,
                 out _, out var rimRemovedKingDistance,
                 out var rimRemovedBestDistance, out var rimRemovedScores);
             var cleanedGlyph = MatchGlyph(
-                cleanGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed,
-                rim.Radius >= referenceRadius + 0.03, glyphThreshold,
+                cleanGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed, glyphThreshold,
                 glyphCenter, glyphCenter, minPitch, rim.Radius,
                 out var normalizedGlyphMask, out _, out _, out _);
             var originalGlyph = MatchGlyph(
-                originalGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed,
-                rim.Radius >= referenceRadius + 0.03, glyphThreshold,
+                originalGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed, glyphThreshold,
                 glyphCenter, glyphCenter, minPitch, rim.Radius,
                 out var originalGlyphMask, out var originalKingDistance,
                 out var originalBestDistance, out var originalScores);
             var coreGlyph = MatchGlyph(
-                coreGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed,
-                rim.Radius >= referenceRadius + 0.03, glyphThreshold,
+                coreGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed, glyphThreshold,
                 glyphCenter, glyphCenter, minPitch, rim.Radius,
                 out var coreGlyphMask, out var coreKingDistance,
                 out var coreBestDistance, out var coreScores);
@@ -576,8 +582,7 @@ internal sealed class BoardVision
             {
                 var expandedCenter = Math.Max(5, (int)Math.Ceiling(expandedRadius));
                 expandedGlyph = MatchGlyph(
-                    expandedGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed,
-                    rim.Radius >= referenceRadius + 0.03, glyphThreshold,
+                    expandedGlyphPixels, isRed ? RedPieces.Keys : BlackPieces.Keys, isRed, glyphThreshold,
                     expandedCenter, expandedCenter, minPitch, rim.Radius,
                     out expandedGlyphMask, out expandedKingDistance,
                     out expandedBestDistance, out expandedScores);
@@ -687,6 +692,44 @@ internal sealed class BoardVision
             if (!selectedGlyphMask.Any(pixel => pixel))
                 selectedGlyphMask = coreGlyphMask;
             glyphMaskObserver?.Invoke(square, (bool[])selectedGlyphMask.Clone());
+            var visualBestCandidate = glyphScores
+                .OrderBy(candidate => candidate.Value)
+                .FirstOrDefault();
+            if (useOcr && !standardOpeningLayout && glyphRecognizer is not null &&
+                (glyph == '\0' || qualityIssues.Count > 0 ||
+                 glyphScores.Count > 1 &&
+                 glyphScores.OrderBy(candidate => candidate.Value).Take(2)
+                     .Select(candidate => candidate.Value).Last() - visualBestCandidate.Value < 0.08) &&
+                glyphRecognizer.TryRecognize(selectedGlyphMask, out var ocrRecognition) &&
+                ocrRecognition.Confidence >= 0.45)
+            {
+                var ocrSideMap = isRed ? RedPieces : BlackPieces;
+                if (ocrSideMap.TryGetValue(ocrRecognition.Glyph, out var ocrPiece))
+                {
+                    var visualOcrDistance = glyphScores.TryGetValue(
+                        ocrRecognition.Glyph, out var existingOcrDistance)
+                        ? existingOcrDistance
+                        : bestDistance;
+                    var fusedDistance = visualOcrDistance * 0.30 +
+                        (1.0 - ocrRecognition.Confidence) * 0.70;
+                    if (!glyphScores.TryGetValue(ocrRecognition.Glyph, out existingOcrDistance) ||
+                        fusedDistance < existingOcrDistance)
+                        glyphScores[ocrRecognition.Glyph] = fusedDistance;
+
+                    glyphOcrObserver?.Invoke(square, ocrRecognition, visualBestCandidate.Key);
+                    if (fusedDistance < bestDistance || glyph == '\0')
+                    {
+                        glyph = ocrRecognition.Glyph;
+                        bestDistance = fusedDistance;
+                        if (char.ToUpperInvariant(ocrPiece) == 'K')
+                            kingDistance = fusedDistance;
+                    }
+                    if (ocrRecognition.Glyph != visualBestCandidate.Key &&
+                        ocrRecognition.Confidence < 0.85)
+                        MarkUncertain(square, "OCR 与视觉字形候选不一致");
+                }
+            }
+
             var wasInferred = glyph == '\0';
             if (glyph == '\0')
             {
@@ -794,8 +837,9 @@ internal sealed class BoardVision
                 visualPieceScores[square] = new Dictionary<char, double>(scores);
             uncertainSquares = unresolvedSquares.ToArray();
         }
+        var ambiguousGlobalAssignments = new HashSet<int>();
         if (!incremental && !standardOpeningLayout && usePieceCountConstraints)
-            AssignPieceTypes(board, pieceScores);
+            ambiguousGlobalAssignments = AssignPieceTypesWithConfidence(board, pieceScores);
         else if (!incremental && !usePieceCountConstraints)
             AssignBestVisualPieceTypes(board, visualPieceScores);
         var assignedCounts = new int[2, PieceTypes.Length];
@@ -816,6 +860,9 @@ internal sealed class BoardVision
             if (candidate >= 0)
                 MarkUncertain(candidate, "未找到可靠的将/帅候选");
         }
+
+        foreach (var square in ambiguousGlobalAssignments)
+            MarkUncertain(square, "棋规约束下存在分数接近的合法全局分配");
 
         for (var square = 0; square < board.Length; square++)
         {
@@ -1837,35 +1884,87 @@ internal sealed class BoardVision
         char[] board,
         Dictionary<int, Dictionary<char, double>> pieceScores)
     {
-        foreach (var isBottomSide in new[] { true, false })
-        {
-            var king = isBottomSide ? 'K' : 'k';
-            var hasLegalKingSquare = Enumerable.Range(0, board.Length)
-                .Any(square => board[square] != '\0' &&
-                               char.IsUpper(board[square]) == isBottomSide &&
-                               XiangqiPieceRules.IsValidSquare(king, square));
-            if (!hasLegalKingSquare)
-            {
-                AssignBestVisualPieceTypes(board, pieceScores);
-                return;
-            }
-        }
-
-        var assignedBoard = (char[])board.Clone();
-        foreach (var isBottomSide in new[] { true, false })
-        {
-            if (!AssignPieceTypesForSide(
-                    assignedBoard, pieceScores, isBottomSide))
-            {
-                AssignBestVisualPieceTypes(board, pieceScores);
-                return;
-            }
-        }
-
-        Array.Copy(assignedBoard, board, board.Length);
+        _ = AssignPieceTypesWithConfidence(board, pieceScores);
     }
 
-    private static bool AssignPieceTypesForSide(
+    internal static HashSet<int> AssignPieceTypesWithConfidence(
+        char[] board,
+        Dictionary<int, Dictionary<char, double>> pieceScores)
+    {
+        var redAssignments = FindPieceTypeAssignmentsForSide(board, pieceScores, isBottomSide: true);
+        var blackAssignments = FindPieceTypeAssignmentsForSide(board, pieceScores, isBottomSide: false);
+        if (redAssignments.Count == 0 || blackAssignments.Count == 0)
+        {
+            AssignBestVisualPieceTypes(board, pieceScores);
+            return [];
+        }
+
+        var validAssignments = new List<CompletePieceAssignment>(
+            redAssignments.Count * blackAssignments.Count);
+        foreach (var redAssignment in redAssignments)
+        foreach (var blackAssignment in blackAssignments)
+        {
+            var candidateBoard = (char[])board.Clone();
+            foreach (var (square, piece) in redAssignment.Pieces)
+                candidateBoard[square] = piece;
+            foreach (var (square, piece) in blackAssignment.Pieces)
+                candidateBoard[square] = piece;
+
+            if (!XiangqiEngine.IsValidPosition(candidateBoard))
+                continue;
+            validAssignments.Add(new CompletePieceAssignment(
+                candidateBoard, redAssignment.Cost + blackAssignment.Cost));
+        }
+
+        if (validAssignments.Count == 0)
+        {
+            var bestRed = redAssignments.MinBy(assignment => assignment.Cost)
+                ?? throw new InvalidOperationException("The red-side assignment list is unexpectedly empty.");
+            var bestBlack = blackAssignments.MinBy(assignment => assignment.Cost)
+                ?? throw new InvalidOperationException("The black-side assignment list is unexpectedly empty.");
+            foreach (var (square, piece) in bestRed.Pieces)
+                board[square] = piece;
+            foreach (var (square, piece) in bestBlack.Pieces)
+                board[square] = piece;
+            return [];
+        }
+
+        var bestAssignment = validAssignments.MinBy(assignment => assignment.Cost)
+            ?? throw new InvalidOperationException("The valid assignment list is unexpectedly empty.");
+        Array.Copy(bestAssignment.Board, board, board.Length);
+        var ambiguousSquares = new HashSet<int>();
+        foreach (var alternative in validAssignments)
+        {
+            if (ReferenceEquals(alternative, bestAssignment))
+                continue;
+
+            var changedSquares = new List<int>();
+            var ambiguityBudget = 0.0;
+            for (var square = 0; square < board.Length; square++)
+            {
+                var bestPiece = bestAssignment.Board[square];
+                var alternativePiece = alternative.Board[square];
+                if (bestPiece == alternativePiece)
+                    continue;
+
+                changedSquares.Add(square);
+                ambiguityBudget += AreConfusablePieceTypes(
+                    char.ToUpperInvariant(bestPiece),
+                    char.ToUpperInvariant(alternativePiece))
+                    ? 0.07
+                    : 0.03;
+            }
+
+            if (changedSquares.Count == 0 ||
+                alternative.Cost - bestAssignment.Cost > ambiguityBudget + 1e-9)
+                continue;
+            ambiguousSquares.UnionWith(changedSquares);
+        }
+
+        return ambiguousSquares;
+    }
+
+    private static List<SidePieceAssignment> FindPieceTypeAssignmentsForSide(
         char[] board,
         Dictionary<int, Dictionary<char, double>> pieceScores,
         bool isBottomSide)
@@ -1876,14 +1975,13 @@ internal sealed class BoardVision
                              pieceScores.ContainsKey(square))
             .ToArray();
         if (squares.Length == 0 || squares.Length > PieceLimits.Sum())
-            return false;
+            return [];
 
         var king = isBottomSide ? 'K' : 'k';
         var kingSquares = squares
             .Where(square => XiangqiPieceRules.IsValidSquare(king, square))
             .ToArray();
-        var bestCost = double.PositiveInfinity;
-        Dictionary<int, char>? bestAssignment = null;
+        var assignments = new List<SidePieceAssignment>(kingSquares.Length);
 
         foreach (var kingSquare in kingSquares)
         {
@@ -1961,7 +2059,7 @@ internal sealed class BoardVision
             if (flow != remainingSquares.Length)
                 continue;
 
-            var assignment = new Dictionary<int, char>
+            var assignment = new Dictionary<int, char>(squares.Length)
             {
                 [kingSquare] = king
             };
@@ -1984,18 +2082,15 @@ internal sealed class BoardVision
                     : 1.0;
             }
 
-            if (totalCost >= bestCost)
-                continue;
-            bestCost = totalCost;
-            bestAssignment = assignment;
+            assignments.Add(new SidePieceAssignment(assignment, totalCost));
         }
 
-        if (bestAssignment is null)
-            return false;
-        foreach (var (square, piece) in bestAssignment)
-            board[square] = piece;
-        return true;
+        return assignments;
     }
+
+    private sealed record SidePieceAssignment(Dictionary<int, char> Pieces, double Cost);
+
+    private sealed record CompletePieceAssignment(char[] Board, double Cost);
 
     private static void AssignBestVisualPieceTypes(
         char[] board,
@@ -2180,7 +2275,6 @@ internal sealed class BoardVision
         List<(int X, int Y)> points,
         IEnumerable<char> candidates,
         bool isRed,
-        bool useLiftedSamples,
         double matchThreshold,
         int centerX,
         int centerY,
@@ -2207,8 +2301,9 @@ internal sealed class BoardVision
         foreach (var glyph in candidates)
         {
             var minimumDifference = MinimumTemplateDifference(source, templates[glyph]);
-            if (PieceSampleTemplates.TryGetValue((glyph, isRed), out var sample))
-                minimumDifference = Math.Min(minimumDifference, Difference(source, sample));
+            if (BoardGlyphTemplates.Templates.TryGetValue((glyph, isRed), out var boardSamples))
+                minimumDifference = Math.Min(
+                    minimumDifference, MinimumTemplateDifference(source, boardSamples));
             if (learnedSampleTemplates.TryGetValue((glyph, isRed), out var learnedSamples))
             {
                 var learnedDifference = ConsensusTemplateDifference(source, learnedSamples);
@@ -2216,8 +2311,6 @@ internal sealed class BoardVision
                     minimumDifference,
                     Math.Max(learnedDifference, minimumDifference - MaximumLearnedSampleImprovement));
             }
-            if (useLiftedSamples && LiftedPieceSampleTemplates.TryGetValue((glyph, isRed), out var liftedSample))
-                minimumDifference = Math.Min(minimumDifference, Difference(source, liftedSample));
             var distance = minimumDifference / (double)source.Length;
             distances[glyph] = distance;
             if (glyph is '帅' or '帥' or '将' or '將')
@@ -2384,7 +2477,7 @@ internal sealed class BoardVision
         expandedForegroundCount >= MinimumGlyphForegroundPoints &&
         expandedForegroundCount >= Math.Ceiling(originalForegroundCount * 0.50);
 
-    private static bool[]? CreateLearnedSampleTemplate(BitmapSource sample, bool isRed)
+    internal static bool[]? CreateLearnedSampleTemplate(BitmapSource sample, bool isRed)
     {
         var image = sample.Format == PixelFormats.Bgra32
             ? sample
@@ -2395,9 +2488,18 @@ internal sealed class BoardVision
             pixelBuffer.Pixels, image.PixelWidth, image.PixelHeight,
             (image.PixelWidth - 1) / 2, (image.PixelHeight - 1) / 2, radius);
         var points = isRed ? foreground.Red : foreground.Black;
-        return points.Count >= MinimumGlyphForegroundPoints
-            ? NormalizeGlyphPoints(points)
-            : null;
+        if (points.Count < MinimumGlyphForegroundPoints)
+            return null;
+
+        var centerX = (image.PixelWidth - 1) / 2;
+        var centerY = (image.PixelHeight - 1) / 2;
+        var normalizedPoints = new List<(int X, int Y)>(points);
+        RemoveCircularRimPointsForNormalization(
+            normalizedPoints, centerX, centerY,
+            Math.Min(image.PixelWidth, image.PixelHeight), 0.42);
+        if (normalizedPoints.Count < MinimumGlyphForegroundPoints)
+            normalizedPoints = points;
+        return NormalizeGlyphPoints(normalizedPoints);
     }
 
     private static char PieceGlyph(char piece)
@@ -2414,87 +2516,6 @@ internal sealed class BoardVision
             'P' => isRed ? '兵' : '卒',
             _ => '\0'
         };
-    }
-
-    private static Dictionary<(char Glyph, bool IsRed), bool[]> CreatePieceSampleTemplates() =>
-        new()
-        {
-            [('仕', true)] = CreatePieceSampleTemplate("red-advisor.png", true),
-            [('士', false)] = CreatePieceSampleTemplate("black-advisor.png", false),
-            [('馬', false)] = CreatePieceSampleTemplate("black-horse.png", false),
-            [('馬', true)] = CreatePieceSampleTemplate("red-horse.png", true),
-            [('車', false)] = CreatePieceSampleTemplate("black-rook.png", false),
-            [('車', true)] = CreatePieceSampleTemplate("red-rook.png", true),
-            [('兵', true)] = CreatePieceSampleTemplate("red-pawn.png", true),
-            [('卒', false)] = CreatePieceSampleTemplate("black-pawn.png", false),
-            [('象', false)] = CreatePieceSampleTemplate("black-elephant.png", false),
-            [('相', true)] = CreatePieceSampleTemplate("red-elephant.png", true),
-            [('將', false)] = CreatePieceSampleTemplate("black-king.png", false),
-            [('帥', true)] = CreatePieceSampleTemplate("red-king.png", true),
-            [('炮', true)] = CreatePieceSampleTemplate("red-cannon.png", true),
-            [('砲', false)] = CreatePieceSampleTemplate("black-cannon.png", false)
-        };
-
-    private static Dictionary<(char Glyph, bool IsRed), bool[]> CreateLiftedPieceSampleTemplates() =>
-        new()
-        {
-            [('兵', true)] = CreatePieceSampleTemplate("lifted-red-pawn.png", true),
-            [('炮', true)] = CreatePieceSampleTemplate("lifted-red-cannon.png", true),
-            [('車', true)] = CreatePieceSampleTemplate("lifted-red-rook.png", true),
-            [('馬', true)] = CreatePieceSampleTemplate("lifted-red-horse.png", true),
-            [('相', true)] = CreatePieceSampleTemplate("lifted-red-elephant.png", true),
-            [('仕', true)] = CreatePieceSampleTemplate("lifted-red-advisor.png", true),
-            [('帥', true)] = CreatePieceSampleTemplate("lifted-red-king.png", true)
-        };
-
-    private static bool[] CreatePieceSampleTemplate(string fileName, bool isRed)
-    {
-        var resourceName = $"ChinaChessAssistant.Assets.PieceSamples.{fileName}";
-        using var stream = typeof(BoardVision).Assembly.GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Missing embedded piece sample: {resourceName}.");
-        var bitmap = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        BitmapSource image = bitmap.Format == PixelFormats.Bgra32
-            ? bitmap
-            : new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
-        var pixels = new byte[image.PixelWidth * image.PixelHeight * 4];
-        image.CopyPixels(pixels, image.PixelWidth * 4, 0);
-
-        var centerX = (image.PixelWidth - 1) / 2.0;
-        var centerY = (image.PixelHeight - 1) / 2.0;
-        var radius = Math.Min(image.PixelWidth, image.PixelHeight) * 0.31;
-        var samples = new List<(int X, int Y, int Offset, double Luma)>();
-        for (var y = 0; y < image.PixelHeight; y++)
-        for (var x = 0; x < image.PixelWidth; x++)
-        {
-            var dx = x - centerX;
-            var dy = y - centerY;
-            if (dx * dx + dy * dy > radius * radius) continue;
-            var offset = (y * image.PixelWidth + x) * 4;
-            samples.Add((x, y, offset, GrayLevel(pixels, offset)));
-        }
-
-        var backgroundLuma = Median(samples.Select(sample => sample.Luma).ToArray());
-        var foreground = new List<(int X, int Y)>();
-        foreach (var sample in samples)
-        {
-            var blue = pixels[sample.Offset];
-            var green = pixels[sample.Offset + 1];
-            var red = pixels[sample.Offset + 2];
-            var contrast = backgroundLuma - sample.Luma;
-            if (isRed
-                    ? IsRedPiecePixel(red, green, blue) &&
-                      contrast >= Math.Max(
-                          MinimumRedForegroundContrast,
-                          backgroundLuma * RelativeRedForegroundContrast)
-                    : contrast >= Math.Max(
-                        MinimumDarkForegroundContrast,
-                        backgroundLuma * RelativeDarkForegroundContrast))
-                foreground.Add((sample.X, sample.Y));
-        }
-
-        if (foreground.Count < MinimumGlyphForegroundPoints)
-            throw new InvalidOperationException($"Piece sample '{fileName}' contains no usable glyph.");
-        return NormalizeGlyphPoints(foreground);
     }
 
     private static int MinimumTemplateDifference(bool[] source, IEnumerable<bool[]> templates)

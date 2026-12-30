@@ -7,7 +7,7 @@ on:
         description: Three-part release version
         required: true
         type: string
-        default: 1.0.55
+        default: 1.0.56
       release_notes:
         description: Release notes shown by the updater
         required: true
