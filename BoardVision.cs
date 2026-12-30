@@ -302,7 +302,7 @@ internal sealed class BoardVision
             PieceClassificationStrategy.OcrVisualWithPieceCountConstraints,
         Action<int, string, string>? glyphQualityObserver = null,
         Action<int, string>? uncertaintyReasonObserver = null,
-        Action<int, PieceGlyphRecognition, char>? glyphOcrObserver = null)
+        Action<int, string, PieceGlyphRecognition?, char>? glyphOcrObserver = null)
     {
         var usePieceCountConstraints = classificationStrategy switch
         {
@@ -601,6 +601,7 @@ internal sealed class BoardVision
             var bestDistance = useRimRemovedMatch ? rimRemovedBestDistance : originalBestDistance;
             var glyphScores = useRimRemovedMatch ? rimRemovedScores : originalScores;
             var selectedGlyphMask = normalizedGlyphMask;
+            var selectedGlyphPixels = useRimRemovedMatch ? glyphPixels : originalGlyphPixels;
             if (ShouldUseRimRemovedMatch(
                     coreGlyph, coreBestDistance, glyph, bestDistance))
             {
@@ -609,6 +610,7 @@ internal sealed class BoardVision
                 bestDistance = coreBestDistance;
                 glyphScores = coreScores;
                 selectedGlyphMask = coreGlyphMask;
+                selectedGlyphPixels = coreGlyphPixels;
                 selectedVariant = "core";
             }
             if (hasExpandedGlyphCandidate &&
@@ -620,6 +622,7 @@ internal sealed class BoardVision
                 bestDistance = expandedBestDistance;
                 glyphScores = expandedScores;
                 selectedGlyphMask = expandedGlyphMask;
+                selectedGlyphPixels = expandedGlyphPixels;
                 selectedVariant = "expanded";
             }
             if (selectedVariant == "original" && originalQuality.HasCircularRimResidual)
@@ -629,6 +632,7 @@ internal sealed class BoardVision
                 bestDistance = rimRemovedBestDistance;
                 glyphScores = rimRemovedScores;
                 selectedGlyphMask = normalizedGlyphMask;
+                selectedGlyphPixels = glyphPixels;
                 selectedVariant = "rim-removed";
             }
             if (selectedVariant == "core" && coreQuality.MayBeClipped)
@@ -638,6 +642,7 @@ internal sealed class BoardVision
                 bestDistance = rimRemovedBestDistance;
                 glyphScores = rimRemovedScores;
                 selectedGlyphMask = normalizedGlyphMask;
+                selectedGlyphPixels = glyphPixels;
                 selectedVariant = "rim-removed";
             }
             if (expandForCompleteness && hasExpandedGlyphCandidate &&
@@ -648,6 +653,7 @@ internal sealed class BoardVision
                 bestDistance = expandedBestDistance;
                 glyphScores = expandedScores;
                 selectedGlyphMask = expandedGlyphMask;
+                selectedGlyphPixels = expandedGlyphPixels;
                 selectedVariant = "expanded";
             }
             else if (selectedVariant == "expanded" &&
@@ -659,6 +665,7 @@ internal sealed class BoardVision
                 bestDistance = rimRemovedBestDistance;
                 glyphScores = rimRemovedScores;
                 selectedGlyphMask = normalizedGlyphMask;
+                selectedGlyphPixels = glyphPixels;
                 selectedVariant = "rim-removed";
             }
             var selectedQuality = selectedVariant switch
@@ -677,9 +684,12 @@ internal sealed class BoardVision
             if (selectedQuality.ForegroundPixels < MinimumGlyphForegroundPoints)
                 qualityIssues.Add($"有效字形像素不足 {selectedQuality.ForegroundPixels}px");
             if (cleanedGlyph != '\0' &&
-                ((glyph != '\0' && cleanedGlyph != glyph) ||
-                 (originalGlyph != '\0' && cleanedGlyph != originalGlyph) ||
-                 (rimRemovedGlyph != '\0' && cleanedGlyph != rimRemovedGlyph)))
+                ((glyph != '\0' &&
+                  !GlyphsRepresentSamePiece(cleanedGlyph, glyph, isRed)) ||
+                 (originalGlyph != '\0' &&
+                  !GlyphsRepresentSamePiece(cleanedGlyph, originalGlyph, isRed)) ||
+                 (rimRemovedGlyph != '\0' &&
+                  !GlyphsRepresentSamePiece(cleanedGlyph, rimRemovedGlyph, isRed))))
                 qualityIssues.Add($"圆边清理后候选变为 {cleanedGlyph}，字形归属不稳定");
             var qualityDetail = qualityIssues.Count == 0
                 ? expandForCompleteness && selectedVariant == "expanded"
@@ -690,18 +700,29 @@ internal sealed class BoardVision
             if (qualityIssues.Count > 0)
                 maskQualityIssues[square] = qualityDetail;
             if (!selectedGlyphMask.Any(pixel => pixel))
+            {
                 selectedGlyphMask = coreGlyphMask;
+                selectedGlyphPixels = coreGlyphPixels;
+            }
             glyphMaskObserver?.Invoke(square, (bool[])selectedGlyphMask.Clone());
             var visualBestCandidate = glyphScores
                 .OrderBy(candidate => candidate.Value)
                 .FirstOrDefault();
-            if (useOcr && !standardOpeningLayout && glyphRecognizer is not null &&
+            var shouldTryOcr = useOcr && !standardOpeningLayout && glyphRecognizer is not null &&
                 (glyph == '\0' || qualityIssues.Count > 0 ||
                  glyphScores.Count > 1 &&
                  glyphScores.OrderBy(candidate => candidate.Value).Take(2)
-                     .Select(candidate => candidate.Value).Last() - visualBestCandidate.Value < 0.08) &&
-                glyphRecognizer.TryRecognize(selectedGlyphMask, out var ocrRecognition) &&
-                ocrRecognition.Confidence >= 0.45)
+                     .Select(candidate => candidate.Value).Last() - visualBestCandidate.Value < 0.08);
+            var ocrMatched = false;
+            var ocrRecognition = default(PieceGlyphRecognition);
+            if (shouldTryOcr)
+            {
+                ocrMatched = glyphRecognizer!.TryRecognize(
+                    selectedGlyphPixels, out ocrRecognition, out var recognizedText);
+                glyphOcrObserver?.Invoke(
+                    square, recognizedText, ocrMatched ? ocrRecognition : null, visualBestCandidate.Key);
+            }
+            if (ocrMatched && ocrRecognition.Confidence >= 0.45)
             {
                 var ocrSideMap = isRed ? RedPieces : BlackPieces;
                 if (ocrSideMap.TryGetValue(ocrRecognition.Glyph, out var ocrPiece))
@@ -716,7 +737,6 @@ internal sealed class BoardVision
                         fusedDistance < existingOcrDistance)
                         glyphScores[ocrRecognition.Glyph] = fusedDistance;
 
-                    glyphOcrObserver?.Invoke(square, ocrRecognition, visualBestCandidate.Key);
                     if (fusedDistance < bestDistance || glyph == '\0')
                     {
                         glyph = ocrRecognition.Glyph;
@@ -1807,6 +1827,14 @@ internal sealed class BoardVision
 
         isRed = hasRedSignal && (!hasBlackSignal || redPixels > blackPixels);
         return true;
+    }
+
+    internal static bool GlyphsRepresentSamePiece(char firstGlyph, char secondGlyph, bool isRed)
+    {
+        var sidePieces = isRed ? RedPieces : BlackPieces;
+        return sidePieces.TryGetValue(firstGlyph, out var firstPiece) &&
+               sidePieces.TryGetValue(secondGlyph, out var secondPiece) &&
+               firstPiece == secondPiece;
     }
 
     private static Rect? FindGridBounds(BitmapSource image, byte[] pixels)

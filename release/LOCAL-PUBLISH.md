@@ -17,7 +17,7 @@ GitHub Actions is kept as a manually triggered, read-only package validation wor
 3. Build the application and, when needed, the full installer:
 
    ```powershell
-   .\release\Build-Release.ps1 -Version 1.0.57 -ReleaseNotes "Release notes" -BuildInstaller
+   .\release\Build-Release.ps1 -Version 1.0.58 -ReleaseNotes "Release notes" -BuildInstaller
    ```
 
    The full installer does not contain a .NET runtime installer. After copying the assistant files, it checks for the .NET 8 Windows Desktop Runtime. If missing, it offers to open Microsoft's download page so the user can install the runtime manually; if present, the assistant can launch normally.

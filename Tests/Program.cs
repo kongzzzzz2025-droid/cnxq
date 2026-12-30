@@ -177,6 +177,9 @@ internal static class Program
         TestGlyphCoreTrim();
         TestForegroundNoiseRemoval();
         TestGlyphNormalization();
+        TestGlyphAliasEquivalence();
+        TestPieceGlyphOcrParsing();
+        TestGlyphOcrPreprocessingPreservesDetail();
         TestRimRemovalBeforeGlyphNormalization();
         TestGlyphMaskCompletenessAssessment();
         TestRimRemovedMatchSelection();
@@ -204,6 +207,8 @@ internal static class Program
         var coreMasks = new Dictionary<int, bool[]>();
         var glyphQuality = new Dictionary<int, (string Variant, string Detail)>();
         var uncertaintyReasons = new Dictionary<int, string>();
+        var ocrAttempts =
+            new Dictionary<int, (string Text, PieceGlyphRecognition? Recognition, char VisualGlyph)>();
         var board = new BoardVision().Read(
             bitmap,
             out var pieces,
@@ -225,7 +230,9 @@ internal static class Program
             glyphQualityObserver: (square, variant, detail) =>
                 glyphQuality[square] = (variant, detail),
             uncertaintyReasonObserver: (square, reason) =>
-                uncertaintyReasons[square] = reason);
+                uncertaintyReasons[square] = reason,
+            glyphOcrObserver: (square, text, recognition, visualGlyph) =>
+                ocrAttempts[square] = (text, recognition, visualGlyph));
         var missingMasks = Enumerable.Range(0, occupiedSquares.Length)
             .Where(square => occupiedSquares[square] && !masks.ContainsKey(square))
             .ToArray();
@@ -312,6 +319,18 @@ internal static class Program
         File.WriteAllText(
             Path.Combine(outputDirectory, "uncertainty-reasons.csv"),
             reasonReport.ToString(),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        var ocrReport = new StringBuilder("row,column,raw_text,candidate_glyph,confidence,visual_glyph").AppendLine();
+        foreach (var (square, result) in ocrAttempts.OrderBy(pair => pair.Key))
+            ocrReport.Append(square / 9 + 1).Append(',')
+                .Append(square % 9 + 1).Append(',')
+                .Append(result.Text.Replace(',', ' ')).Append(',')
+                .Append(result.Recognition?.Glyph).Append(',')
+                .Append(result.Recognition?.Confidence.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
+                .AppendLine(result.VisualGlyph.ToString());
+        File.WriteAllText(
+            Path.Combine(outputDirectory, "ocr-attempts.csv"),
+            ocrReport.ToString(),
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "rim-removed-candidates"), rimRemovedMasks);
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "original-candidates"), originalMasks);
@@ -846,6 +865,61 @@ internal static class Program
                      (BoardVision.GlyphTemplateSize - 1) / 2.0) > 0.5)
             throw new InvalidOperationException(
                 "Glyph normalization must center a tight crop within pixel rounding and preserve its aspect ratio.");
+    }
+
+    private static void TestGlyphAliasEquivalence()
+    {
+        if (!BoardVision.GlyphsRepresentSamePiece('车', '車', isRed: true) ||
+            !BoardVision.GlyphsRepresentSamePiece('馬', '马', isRed: false) ||
+            !BoardVision.GlyphsRepresentSamePiece('炮', '砲', isRed: false) ||
+            BoardVision.GlyphsRepresentSamePiece('車', '炮', isRed: true) ||
+            BoardVision.GlyphsRepresentSamePiece('砲', '炮', isRed: true))
+            throw new InvalidOperationException(
+                "Glyph variants should be compared by side-specific piece identity.");
+    }
+
+    private static void TestPieceGlyphOcrParsing()
+    {
+        if (!PieceGlyphOcr.TryParseGlyph("車\r\n", out var glyph) ||
+            glyph != '車' ||
+            PieceGlyphOcr.TryParseGlyph("普通文本車", out _) ||
+            PieceGlyphOcr.TryParseGlyph("車車", out _) ||
+            PieceGlyphOcr.TryParseGlyph(string.Empty, out _))
+            throw new InvalidOperationException(
+                "OCR must return exactly one allowed chess-piece glyph.");
+    }
+
+    private static void TestGlyphOcrPreprocessingPreservesDetail()
+    {
+        var points = new List<(int X, int Y)>();
+        for (var y = 10; y < 30; y++)
+        {
+            points.Add((10, y));
+            points.Add((12, y));
+        }
+
+        using var stream = new MemoryStream(GlyphPreprocessor.CreateOcrImage(points));
+        var image = BitmapFrame.Create(
+            stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        image.Freeze();
+        var pixels = new byte[image.PixelWidth * image.PixelHeight];
+        image.CopyPixels(pixels, image.PixelWidth, 0);
+        var middleRow = image.PixelHeight / 2;
+        var foregroundRuns = 0;
+        var inForeground = false;
+        for (var x = 0; x < image.PixelWidth; x++)
+        {
+            var isForeground = pixels[middleRow * image.PixelWidth + x] < byte.MaxValue;
+            if (isForeground && !inForeground)
+                foregroundRuns++;
+            inForeground = isForeground;
+        }
+
+        if (image.PixelWidth <= BoardVision.GlyphTemplateSize * 5 + 20 ||
+            image.PixelHeight != image.PixelWidth ||
+            foregroundRuns != 2)
+            throw new InvalidOperationException(
+                "OCR preprocessing must retain native glyph detail and preserve narrow stroke gaps.");
     }
 
     private static void TestRimRemovalBeforeGlyphNormalization()

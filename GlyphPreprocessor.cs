@@ -63,23 +63,41 @@ internal static class GlyphPreprocessor
         return mask;
     }
 
-    internal static byte[] CreateOcrImage(bool[] mask)
+    internal static byte[] CreateOcrImage(IReadOnlyCollection<(int X, int Y)> points)
     {
-        ArgumentNullException.ThrowIfNull(mask);
-        if (mask.Length != Size * Size)
-            throw new ArgumentException($"A glyph mask must be {Size}x{Size}.", nameof(mask));
+        ArgumentNullException.ThrowIfNull(points);
+        if (points.Count == 0)
+            throw new ArgumentException("A glyph must contain foreground points.", nameof(points));
 
-        const int scale = 5;
-        const int padding = 10;
-        var imageSize = Size * scale + padding * 2;
+        const int ocrGlyphSize = 40;
+        const int scale = 4;
+        const int padding = 20;
+        const double maximumExtent = ocrGlyphSize * 0.9;
+        var minX = points.Min(point => point.X);
+        var maxX = points.Max(point => point.X);
+        var minY = points.Min(point => point.Y);
+        var maxY = points.Max(point => point.Y);
+        var width = maxX - minX + 1;
+        var height = maxY - minY + 1;
+        if (width < 3 || height < 3)
+            throw new ArgumentException("A glyph must span at least three pixels in each dimension.", nameof(points));
+
+        var normalizationScale = maximumExtent / Math.Max(width, height);
+        var normalizedWidth = Math.Max(1, (int)Math.Round(width * normalizationScale));
+        var normalizedHeight = Math.Max(1, (int)Math.Round(height * normalizationScale));
+        var offsetX = (ocrGlyphSize - normalizedWidth) / 2;
+        var offsetY = (ocrGlyphSize - normalizedHeight) / 2;
+        var normalizedPoints = new HashSet<(int X, int Y)>();
+        foreach (var (x, y) in points)
+            normalizedPoints.Add((
+                offsetX + Math.Clamp((int)Math.Round((x - minX) * normalizationScale), 0, normalizedWidth - 1),
+                offsetY + Math.Clamp((int)Math.Round((y - minY) * normalizationScale), 0, normalizedHeight - 1)));
+
+        var imageSize = ocrGlyphSize * scale + padding * 2;
         var pixels = new byte[imageSize * imageSize];
         Array.Fill(pixels, byte.MaxValue);
-        for (var y = 0; y < Size; y++)
-        for (var x = 0; x < Size; x++)
+        foreach (var (x, y) in normalizedPoints)
         {
-            if (!mask[y * Size + x])
-                continue;
-
             var left = padding + x * scale;
             var top = padding + y * scale;
             for (var dy = 0; dy < scale; dy++)
@@ -87,7 +105,7 @@ internal static class GlyphPreprocessor
         }
 
         var bitmap = BitmapSource.Create(
-            imageSize, imageSize, 96, 96, PixelFormats.Gray8, null, pixels, imageSize);
+            imageSize, imageSize, 300, 300, PixelFormats.Gray8, null, pixels, imageSize);
         bitmap.Freeze();
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));

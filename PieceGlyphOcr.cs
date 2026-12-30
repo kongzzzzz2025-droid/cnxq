@@ -9,7 +9,10 @@ internal readonly record struct PieceGlyphRecognition(char Glyph, double Confide
 
 internal interface IPieceGlyphRecognizer
 {
-    bool TryRecognize(bool[] normalizedMask, out PieceGlyphRecognition recognition);
+    bool TryRecognize(
+        IReadOnlyCollection<(int X, int Y)> glyphPixels,
+        out PieceGlyphRecognition recognition,
+        out string recognizedText);
 }
 
 internal sealed class PieceGlyphOcr : IPieceGlyphRecognizer
@@ -33,30 +36,47 @@ internal sealed class PieceGlyphOcr : IPieceGlyphRecognizer
         }
     }
 
-    public bool TryRecognize(bool[] normalizedMask, out PieceGlyphRecognition recognition)
+    public bool TryRecognize(
+        IReadOnlyCollection<(int X, int Y)> glyphPixels,
+        out PieceGlyphRecognition recognition,
+        out string recognizedText)
     {
-        ArgumentNullException.ThrowIfNull(normalizedMask);
+        ArgumentNullException.ThrowIfNull(glyphPixels);
         recognition = default;
-        if (normalizedMask.Length != GlyphPreprocessor.Size * GlyphPreprocessor.Size ||
-            normalizedMask.Count(pixel => pixel) < 8)
+        recognizedText = string.Empty;
+        if (glyphPixels.Count < 8)
             return false;
 
-        var imageBytes = GlyphPreprocessor.CreateOcrImage(normalizedMask);
+        var imageBytes = GlyphPreprocessor.CreateOcrImage(glyphPixels);
         lock (EngineLock)
         {
             var engine = SharedEngine.Value;
             using var image = TesseractOCR.Pix.Image.LoadFromMemory(imageBytes);
-            using var page = engine.Process(image, PageSegMode.SingleWord);
+            using var page = engine.Process(image, PageSegMode.SingleChar);
             var text = page.Text.Trim();
-            var recognizedGlyphs = text.Where(AllowedGlyphs.Contains).Distinct().ToArray();
-            if (recognizedGlyphs.Length != 1 ||
+            recognizedText = text;
+            if (!TryParseGlyph(text, out var glyph) ||
                 !double.IsFinite(page.MeanConfidence))
                 return false;
 
             recognition = new PieceGlyphRecognition(
-                recognizedGlyphs[0], page.MeanConfidence / 100.0);
+                glyph, page.MeanConfidence / 100.0);
             return true;
         }
+    }
+
+    internal static bool TryParseGlyph(string text, out char glyph)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var candidate = text.Trim();
+        if (candidate.Length == 1 && AllowedGlyphs.Contains(candidate[0]))
+        {
+            glyph = candidate[0];
+            return true;
+        }
+
+        glyph = '\0';
+        return false;
     }
 
     private static Engine CreateEngine()
