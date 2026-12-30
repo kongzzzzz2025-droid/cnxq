@@ -1,0 +1,18 @@
+Pikafish 2026-09-06
+
+The files pikafish.exe and pikafish.nnue are from the official Pikafish
+Windows universal-binary release. The upstream executable
+Pikafish-Windows-x86-64-universal.exe is renamed pikafish.exe for the
+application's stable same-directory launch path:
+https://github.com/official-pikafish/Pikafish/releases/tag/Pikafish-2026-09-06
+
+Release archive SHA-256:
+41952bbfe2520faceb5902c69e6ab4845cc999841d2b49a95cc1be7867a25e5b
+
+Pikafish is licensed under GNU GPL version 3. The complete license is
+provided in Copying.txt. The matching upstream source snapshot is included
+as Pikafish-2026-09-06-source.zip (commit 4c17cee11f888ae1d48a9494f2e2239f019f0a1f).
+Pikafish upstream: https://github.com/official-pikafish/Pikafish
+
+Pikafish is launched as a separate process and communicates through UCI.
+Refer to the included license and source for Pikafish redistribution terms.

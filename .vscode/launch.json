@@ -1,0 +1,16 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": ".NET: Debug China Chess Assistant",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build ChinaChessAssistant",
+      "program": "${workspaceFolder}\\bin\\Debug\\net8.0-windows\\win-x64\\ChinaChessAssistant.dll",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "stopAtEntry": false
+    }
+  ]
+}
