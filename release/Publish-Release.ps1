@@ -133,7 +133,13 @@ try {
         'release', 'list', '--repo', $repository, '--limit', '1',
         '--exclude-drafts', '--exclude-pre-releases',
         '--json', 'tagName', '--jq', '.[0].tagName // empty')
-    $previousTag = ([string]($previousTagOutput | Select-Object -First 1)).Trim()
+    $previousTag = ''
+    if ($null -ne $previousTagOutput) {
+        $firstPreviousTag = $previousTagOutput | Select-Object -First 1
+        if ($null -ne $firstPreviousTag) {
+            $previousTag = ([string]$firstPreviousTag).Trim()
+        }
+    }
     $existingAssetUrls = @{}
     if (-not [string]::IsNullOrWhiteSpace($previousTag) -and $previousTag -ne 'null') {
         if ($previousTag -notmatch '^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$' -or
