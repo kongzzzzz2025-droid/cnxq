@@ -25,9 +25,11 @@ internal sealed record IncrementalFileManifest(
     string Url);
 
 internal sealed record IncrementalReleaseManifest(
+    string BaseVersion,
     string Version,
     string ReleaseNotes,
-    IReadOnlyList<IncrementalFileManifest> Files);
+    IReadOnlyList<IncrementalFileManifest> Files,
+    IReadOnlyList<string> DeletedFiles);
 
 internal readonly record struct InstallerDownloadProgress(
     long BytesReceived,
@@ -168,7 +170,7 @@ internal sealed class UpdateService
     internal const string ManifestUrl =
         "https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.0.53/latest.json";
     internal const string IncrementalManifestUrl =
-        "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest.json";
+        "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json";
     private const long MaximumManifestBytes = 4 * 1024 * 1024;
     private const long MaximumInstallerBytes = 1024L * 1024 * 1024;
     private const long MaximumUpdateFileBytes = 1024L * 1024 * 1024;
@@ -207,9 +209,12 @@ internal sealed class UpdateService
         var manifest = ParseIncrementalManifest(
             await DownloadManifestBytesAsync(
                 new Uri(IncrementalManifestUrl), cancellationToken).ConfigureAwait(false));
-        return IsNewerVersion(manifest.Version, CurrentVersion)
-            ? manifest
-            : null;
+        if (!IsNewerVersion(manifest.Version, CurrentVersion))
+            return null;
+        if (ParseVersion(manifest.BaseVersion) != CurrentVersion)
+            throw new InvalidDataException(
+                $"此增量更新适用于 {manifest.BaseVersion}，当前版本为 {CurrentVersion}。请先安装对应的完整安装包。");
+        return manifest;
     }
 
     internal async Task<long> DownloadChangedFilesAsync(
@@ -235,28 +240,46 @@ internal sealed class UpdateService
         var downloadCancellationToken = linkedCancellation?.Token ?? cancellationToken;
         var downloadStartedTimestamp = Stopwatch.GetTimestamp();
         var changedFiles = new List<(IncrementalFileManifest File, string Destination)>();
+        var uniqueBlobSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var manifestPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long totalBytes = 0;
+        long totalStagedBytes = 0;
         foreach (var file in manifest.Files)
         {
             if (file is null)
                 throw new InvalidDataException("The incremental update manifest contains an empty file entry.");
             var relativePath = ValidateIncrementalRelativePath(file.Path);
+            if (!manifestPaths.Add(relativePath) || !IsValidSha256(file.Sha256))
+                throw new InvalidDataException("The incremental update manifest contains a duplicate path or invalid hash.");
             var destination = Path.GetFullPath(Path.Combine(
                 installRoot, relativePath.Replace('/', Path.DirectorySeparatorChar)));
             if (!IsWithinDirectory(installRoot, destination))
                 throw new InvalidDataException("An update file resolved outside the application directory.");
 
-            if (await MatchesFileAsync(destination, file, cancellationToken).ConfigureAwait(false))
-                continue;
-            if (file.Size > MaximumUpdateFileBytes ||
-                file.Size > MaximumUpdateTotalBytes - totalBytes)
+            if (file.Size < 0 || file.Size > MaximumUpdateFileBytes)
                 throw new InvalidDataException("The incremental update exceeds the allowed download size.");
-            totalBytes += file.Size;
+            if (file.Size > MaximumUpdateTotalBytes - totalStagedBytes)
+                throw new InvalidDataException("The incremental update exceeds the allowed staging size.");
+            totalStagedBytes += file.Size;
+            if (uniqueBlobSizes.TryGetValue(file.Sha256, out var existingSize))
+            {
+                if (existingSize != file.Size)
+                    throw new InvalidDataException(
+                        "Files with the same SHA-256 must have the same declared size.");
+            }
+            else
+            {
+                if (file.Size > MaximumUpdateTotalBytes - totalBytes)
+                    throw new InvalidDataException("The incremental update exceeds the allowed download size.");
+                uniqueBlobSizes.Add(file.Sha256, file.Size);
+                totalBytes += file.Size;
+            }
             changedFiles.Add((file, destination));
         }
 
         Directory.CreateDirectory(stageRoot);
         var filesRoot = Path.Combine(stageRoot, "files");
+        var stagedBlobs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         long downloadedBytes = 0;
         progress?.Report(new InstallerDownloadProgress(0, totalBytes));
         try
@@ -274,6 +297,11 @@ internal sealed class UpdateService
                 var destinationDirectory = Path.GetDirectoryName(destination)
                     ?? throw new InvalidDataException("A staged update file has no parent directory.");
                 Directory.CreateDirectory(destinationDirectory);
+                if (stagedBlobs.TryGetValue(file.Sha256, out var existingBlobPath))
+                {
+                    File.Copy(existingBlobPath, destination, overwrite: false);
+                    continue;
+                }
                 var temporaryPath = destination + $".{Guid.NewGuid():N}.partial";
                 try
                 {
@@ -339,6 +367,7 @@ internal sealed class UpdateService
                     await output.FlushAsync(downloadCancellationToken).ConfigureAwait(false);
                     await output.DisposeAsync().ConfigureAwait(false);
                     File.Move(temporaryPath, destination, overwrite: true);
+                    stagedBlobs.Add(file.Sha256, destination);
                     downloadedBytes += fileBytes;
                 }
                 finally
@@ -398,11 +427,16 @@ internal sealed class UpdateService
             throw new InvalidDataException("The incremental update manifest is not valid JSON.", exception);
         }
 
-        if (manifest is null || string.IsNullOrWhiteSpace(manifest.ReleaseNotes) ||
+        if (manifest is null || string.IsNullOrWhiteSpace(manifest.BaseVersion) ||
+            string.IsNullOrWhiteSpace(manifest.ReleaseNotes) ||
             manifest.ReleaseNotes.Length > 4000 ||
-            manifest.Files is null || manifest.Files.Count is 0 or > MaximumUpdateFiles)
+            manifest.Files is null || manifest.DeletedFiles is null ||
+            manifest.Files.Count + manifest.DeletedFiles.Count > MaximumUpdateFiles)
             throw new InvalidDataException("The incremental update manifest has invalid required fields.");
+        var baseVersion = ParseVersion(manifest.BaseVersion);
         _ = ParseVersion(manifest.Version);
+        if (ParseVersion(manifest.Version) <= baseVersion)
+            throw new InvalidDataException("The incremental update version must be newer than its base version.");
 
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in manifest.Files)
@@ -416,6 +450,12 @@ internal sealed class UpdateService
             if (!Uri.TryCreate(file.Url, UriKind.Absolute, out var fileUri))
                 throw new InvalidDataException("The incremental update manifest contains an invalid file URL.");
             _ = ValidateIncrementalFileUri(fileUri, file);
+        }
+        foreach (var deletedFile in manifest.DeletedFiles)
+        {
+            var relativePath = ValidateIncrementalRelativePath(deletedFile);
+            if (!paths.Add(relativePath))
+                throw new InvalidDataException("The incremental update manifest contains duplicate paths.");
         }
         return manifest;
     }
@@ -438,7 +478,7 @@ internal sealed class UpdateService
         ValidateGitHubResponseUri(
             response.RequestMessage?.RequestUri
             ?? throw new InvalidDataException("The update manifest response has no request URI."),
-            "updates-latest.json");
+            "updates-latest-delta.json");
         if (response.Content.Headers.ContentLength is > MaximumManifestBytes)
             throw new InvalidDataException("The update manifest is larger than the allowed limit.");
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken)
@@ -457,31 +497,13 @@ internal sealed class UpdateService
         return buffer.ToArray();
     }
 
-    private static async Task<bool> MatchesFileAsync(
-        string path,
-        IncrementalFileManifest file,
-        CancellationToken cancellationToken)
-    {
-        if (!File.Exists(path))
-            return false;
-        var info = new FileInfo(path);
-        if (info.Length != file.Size)
-            return false;
-        await using var stream = new FileStream(
-            path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        return CryptographicOperations.FixedTimeEquals(
-            Convert.FromHexString(file.Sha256), hash);
-    }
-
     private static string ValidateIncrementalRelativePath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.Length > 240 ||
             path.Contains('\\') || path.Contains(':') || Path.IsPathRooted(path) ||
             path.Split('/').Any(part => part is "" or "." or "..") ||
             string.Equals(path.Split('/')[0], "Data", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(path, "ChinaChessUpdater.exe", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileName(path).StartsWith("ChinaChessUpdater.", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(path, "release-manifest.json", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException($"The update manifest contains an unsafe path: {path}");
         return path;
@@ -737,7 +759,7 @@ internal sealed class UpdateService
     private static void ValidateIncrementalManifestRequestUri(Uri uri)
     {
         var expectedPath =
-            "/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest.json";
+            "/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json";
         if (!uri.IsAbsoluteUri ||
             !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(uri.IdnHost, "github.com", StringComparison.OrdinalIgnoreCase) ||
@@ -763,10 +785,10 @@ internal sealed class UpdateService
                     "download/v[0-9]+\\.[0-9]+\\.[0-9]+/" +
                     Regex.Escape(expectedAssetName) + "$",
                 RegexOptions.CultureInvariant);
-            var isLatestManifest = expectedAssetName == "updates-latest.json" &&
+            var isLatestManifest = expectedAssetName == "updates-latest-delta.json" &&
                 string.Equals(
                     uri.AbsolutePath,
-                    "/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest.json",
+                    "/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json",
                     StringComparison.Ordinal);
             if (uri.Query.Length != 0 || (!isVersionedAsset && !isLatestManifest))
                 throw new InvalidDataException("The GitHub release response is not the expected asset.");

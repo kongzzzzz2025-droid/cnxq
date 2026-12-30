@@ -1,6 +1,7 @@
 /private-secrets/
 /.wrangler/
 /artifacts/
+/net8/windowsdesktop-runtime-8.0.34-win-x64.exe
 /license-service/
 /bin/
 /obj/

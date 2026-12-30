@@ -6,7 +6,13 @@ using System.Windows.Forms;
 namespace ChinaChessUpdater;
 
 internal sealed record ManifestFile(string Path, string Sha256, long Size, string Url);
-internal sealed record ReleaseManifest(string Version, string ReleaseNotes, ManifestFile[] Files);
+internal sealed record ReleaseManifest(
+    string BaseVersion,
+    string Version,
+    string ReleaseNotes,
+    ManifestFile[] Files,
+    string[] DeletedFiles);
+internal sealed record InstalledReleaseManifest(string Version);
 internal sealed record UpdateActionRecord(
     string FromVersion,
     string ToVersion,
@@ -139,14 +145,12 @@ internal static class Program
         var stagedManifestPath = Path.Combine(stageRoot, "release-manifest.json");
         var nextManifest = ReadManifest(stagedManifestPath);
         var previousManifest = File.Exists(installedManifestPath)
-            ? ReadManifest(installedManifestPath)
+            ? ReadInstalledManifest(installedManifestPath)
             : throw new InvalidDataException("The installed release manifest is missing.");
-        var previousPaths = new HashSet<string>(
-            previousManifest.Files.Select(file => ValidateRelativePath(file.Path)),
-            StringComparer.OrdinalIgnoreCase);
-        var nextPaths = new HashSet<string>(
-            nextManifest.Files.Select(file => ValidateRelativePath(file.Path)),
-            StringComparer.OrdinalIgnoreCase);
+        if (ParseVersion(nextManifest.BaseVersion) != ParseVersion(previousManifest.Version))
+            throw new InvalidDataException(
+                $"The update is based on {nextManifest.BaseVersion}, but the installed version is {previousManifest.Version}.");
+
         var changes = new List<FileChange>();
         var addedFiles = new List<string>();
         var updatedFiles = new List<string>();
@@ -157,30 +161,20 @@ internal static class Program
             var relativePath = ValidateRelativePath(file.Path);
             var destination = ResolveManagedPath(installRoot, relativePath);
             var stagedPath = ResolveManagedPath(Path.Combine(stageRoot, "files"), relativePath);
-            if (File.Exists(stagedPath))
-            {
-                VerifyFile(stagedPath, file);
-                changes.Add(new FileChange(relativePath, destination, stagedPath, null));
-                if (previousPaths.Contains(relativePath))
-                    updatedFiles.Add(relativePath);
-                else
-                    addedFiles.Add(relativePath);
-            }
+            if (!File.Exists(stagedPath))
+                throw new InvalidDataException(
+                    $"A required update file is missing from staging: {relativePath}");
+            VerifyFile(stagedPath, file);
+            changes.Add(new FileChange(relativePath, destination, stagedPath, null));
+            if (File.Exists(destination))
+                updatedFiles.Add(relativePath);
             else
-            {
-                if (!File.Exists(destination) || !MatchesFile(destination, file))
-                    throw new InvalidDataException(
-                        $"A required update file is missing from staging and the installation: {relativePath}");
-                if (!previousPaths.Contains(relativePath))
-                    addedFiles.Add(relativePath);
-            }
+                addedFiles.Add(relativePath);
         }
 
-        foreach (var oldFile in previousManifest.Files)
+        foreach (var path in nextManifest.DeletedFiles)
         {
-            var relativePath = ValidateRelativePath(oldFile.Path);
-            if (nextPaths.Contains(relativePath))
-                continue;
+            var relativePath = ValidateRelativePath(path);
             deletedFiles.Add(relativePath);
             var destination = ResolveManagedPath(installRoot, relativePath);
             if (File.Exists(destination))
@@ -347,20 +341,60 @@ internal static class Program
                 File.ReadAllText(path),
                 new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
             ?? throw new InvalidDataException("A release manifest is empty.");
-        if (manifest.Files is null || manifest.Files.Length is 0 or > 512)
+        if (string.IsNullOrWhiteSpace(manifest.ReleaseNotes) ||
+            manifest.ReleaseNotes.Length > 4000 ||
+            manifest.Files is null || manifest.DeletedFiles is null ||
+            manifest.Files.Length + manifest.DeletedFiles.Length > 512)
             throw new InvalidDataException("A release manifest has an invalid file count.");
+        var baseVersion = ParseVersion(manifest.BaseVersion);
+        if (ParseVersion(manifest.Version) <= baseVersion)
+            throw new InvalidDataException("A release manifest version must be newer than its base version.");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long totalSize = 0;
         foreach (var file in manifest.Files)
         {
             if (file is null)
                 throw new InvalidDataException("A release manifest contains an empty file entry.");
             var relativePath = ValidateRelativePath(file.Path);
             if (!paths.Add(relativePath) || file.Size < 0 ||
+                file.Size > 1024L * 1024 * 1024 ||
+                file.Size > 2L * 1024 * 1024 * 1024 - totalSize ||
                 file.Sha256 is not { Length: 64 } ||
                 !file.Sha256.All(Uri.IsHexDigit))
                 throw new InvalidDataException("A release manifest contains an invalid file entry.");
+            totalSize += file.Size;
+        }
+        foreach (var deletedFile in manifest.DeletedFiles)
+        {
+            var relativePath = ValidateRelativePath(deletedFile);
+            if (!paths.Add(relativePath))
+                throw new InvalidDataException("A release manifest contains duplicate paths.");
         }
         return manifest;
+    }
+
+    private static InstalledReleaseManifest ReadInstalledManifest(string path)
+    {
+        if (new FileInfo(path).Length > 4 * 1024 * 1024)
+            throw new InvalidDataException("The installed release manifest exceeds the 4 MiB limit.");
+        var manifest = JsonSerializer.Deserialize<InstalledReleaseManifest>(
+                File.ReadAllText(path),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new InvalidDataException("The installed release manifest is empty.");
+        _ = ParseVersion(manifest.Version);
+        return manifest;
+    }
+
+    private static Version ParseVersion(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidDataException("A release manifest has no version.");
+        var parts = value.Split('.');
+        if (parts.Length != 3 ||
+            parts.Any(part => part.Length == 0 || part.Any(character => !char.IsAsciiDigit(character))) ||
+            !Version.TryParse(value, out var version))
+            throw new InvalidDataException("Release versions must use three numeric components.");
+        return version;
     }
 
     private static string ValidateRelativePath(string path)
@@ -369,7 +403,7 @@ internal static class Program
             Path.IsPathRooted(path) || path.Contains(':') ||
             path.Split('/').Any(part => part is "" or "." or "..") ||
             string.Equals(path.Split('/')[0], "Data", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(path, "ChinaChessUpdater.exe", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileName(path).StartsWith("ChinaChessUpdater.", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(path, "release-manifest.json", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException($"An update contains an unsafe managed path: {path}");
         return path;

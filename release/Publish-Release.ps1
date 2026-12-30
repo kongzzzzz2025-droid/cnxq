@@ -7,8 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $repository = 'kongzzzzz2025-droid/cnxq'
 $artifactDirectory = [IO.Path]::GetFullPath($ArtifactDirectory)
-$manifestPath = Join-Path $artifactDirectory 'updates\latest.json'
 $publishDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $artifactDirectory)) 'publish'
+$releaseManifestPath = Join-Path $artifactDirectory 'release-manifest.json'
+$baselineManifestPath = Join-Path $artifactDirectory 'release-manifest.previous.json'
+$deltaManifestPath = Join-Path $artifactDirectory 'updates\latest.json'
+$legacyUpdateManifestPath = Join-Path $artifactDirectory 'updates\legacy-full.json'
 $installerManifestPath = Join-Path $artifactDirectory 'latest.json'
 $temporaryDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $artifactDirectory)) (
     'temp\github-release-' + [Guid]::NewGuid().ToString('N'))
@@ -17,8 +20,8 @@ $gitHubCli = Get-Command gh -CommandType Application -ErrorAction SilentlyContin
 if (-not $gitHubCli) {
     throw 'GitHub CLI (gh) is required. Install it and authenticate with: gh auth login'
 }
-if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    throw "Incremental release manifest was not found: $manifestPath"
+if (-not (Test-Path -LiteralPath $releaseManifestPath -PathType Leaf)) {
+    throw "Full release manifest was not found: $releaseManifestPath"
 }
 if (-not (Test-Path -LiteralPath $publishDirectory -PathType Container)) {
     throw "The local multi-file publish directory was not found: $publishDirectory"
@@ -42,14 +45,37 @@ function Invoke-GitHubCli {
     return @($output)
 }
 
+function Test-ManagedPath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+    $segments = $Path.Split('/')
+    $unsafeSegment = $segments | Where-Object { $_ -in @('', '.', '..') } |
+        Select-Object -First 1
+    return -not [string]::IsNullOrWhiteSpace($Path) -and
+        $Path.Length -le 240 -and
+        -not $Path.Contains('\') -and
+        -not $Path.Contains(':') -and
+        -not $Path.StartsWith('/') -and
+        $null -eq $unsafeSegment -and
+        $segments[0] -ine 'Data' -and
+        [IO.Path]::GetFileName($Path) -inotmatch '^ChinaChessUpdater\.' -and
+        $Path -ine 'release-manifest.json'
+}
+
 $null = Invoke-GitHubCli -Arguments @('auth', 'status', '--hostname', 'github.com')
-$manifest = [IO.File]::ReadAllText($manifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+$manifest = [IO.File]::ReadAllText($releaseManifestPath, [Text.Encoding]::UTF8) |
+    ConvertFrom-Json
 if ($manifest.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
     [string]::IsNullOrWhiteSpace($manifest.releaseNotes) -or
     $manifest.releaseNotes.Length -gt 4000 -or
     $manifest.files -isnot [System.Array] -or
-    $manifest.files.Count -lt 1 -or $manifest.files.Count -gt 512) {
-    throw 'The incremental release manifest has invalid version, notes, or file entries.'
+    $manifest.files.Count -lt 1 -or $manifest.files.Count -gt 512 -or
+    $manifest.updaterFiles -isnot [System.Array] -or
+    $manifest.updaterFiles.Count -lt 1 -or $manifest.updaterFiles.Count -gt 8) {
+    throw 'The full release manifest has invalid version, notes, or file entries.'
 }
 
 $tag = "v$($manifest.version)"
@@ -57,32 +83,23 @@ $tagPrefix = "https://github.com/$repository/releases/download/"
 $expectedAssetPrefix = "$tagPrefix$tag/"
 $managedRoot = [IO.Path]::GetFullPath($publishDirectory).TrimEnd('\') + '\'
 $seenPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$currentFiles = @()
+$currentFiles = [Collections.Generic.List[object]]::new()
+$totalCurrentSize = 0L
 foreach ($entry in $manifest.files) {
     $relativePath = [string]$entry.path
     $sha256 = ([string]$entry.sha256).ToLowerInvariant()
-    $unsafeSegment = $relativePath.Split('/') |
-        Where-Object { $_ -in @('', '.', '..') } |
-        Select-Object -First 1
-    if ([string]::IsNullOrWhiteSpace($relativePath) -or $relativePath.Length -gt 240 -or
-        $relativePath.Contains('\') -or $relativePath.Contains(':') -or
-        $relativePath.StartsWith('/') -or $null -ne $unsafeSegment -or
-        $relativePath.Split('/')[0] -ieq 'Data' -or
-        $relativePath -ieq 'latest.json' -or
-        $relativePath -ieq 'updates/latest.json' -or
-        $relativePath -ieq 'ChinaChessUpdater.exe' -or
-        $relativePath -ieq 'release-manifest.json' -or
-        -not $seenPaths.Add($relativePath)) {
-        throw "The incremental manifest contains an unsafe or duplicate path: $relativePath"
+    if (-not (Test-ManagedPath $relativePath) -or -not $seenPaths.Add($relativePath)) {
+        throw "The full manifest contains an unsafe or duplicate path: $relativePath"
     }
     if ($sha256 -notmatch '^[0-9a-f]{64}$' -or
         (($entry.size -isnot [long]) -and ($entry.size -isnot [int])) -or
-        $entry.size -lt 0 -or $entry.size -gt 1GB) {
-        throw "The incremental manifest contains an invalid hash or size: $relativePath"
+        $entry.size -lt 0 -or $entry.size -gt 1GB -or
+        $entry.size -gt 2GB - $totalCurrentSize) {
+        throw "The full manifest contains an invalid hash or size: $relativePath"
     }
     $currentUrl = "$expectedAssetPrefix" + "update-$sha256.blob"
     if ([string]$entry.url -cne $currentUrl) {
-        throw "The incremental manifest contains an unexpected GitHub asset URL: $relativePath"
+        throw "The full manifest contains an unexpected GitHub asset URL: $relativePath"
     }
 
     $localPath = [IO.Path]::GetFullPath((Join-Path $publishDirectory (
@@ -97,94 +114,199 @@ foreach ($entry in $manifest.files) {
         throw "The release file does not match the manifest: $relativePath"
     }
     $entry.sha256 = $sha256
-    $currentFiles += [pscustomobject]@{
+    $totalCurrentSize += [long]$entry.size
+    $currentFiles.Add([pscustomobject]@{
         Entry = $entry
         Path = $relativePath
         Sha256 = $sha256
         Size = [long]$entry.size
         LocalPath = $localPath
         Url = $currentUrl
+    })
+}
+$seenUpdaterFiles = [Collections.Generic.HashSet[string]]::new(
+    [StringComparer]::OrdinalIgnoreCase)
+$currentUpdaterFiles = @{}
+foreach ($entry in $manifest.updaterFiles) {
+    $name = [string]$entry.path
+    $sha256 = ([string]$entry.sha256).ToLowerInvariant()
+    if ($name -notmatch '^ChinaChessUpdater\.(exe|dll|deps\.json|runtimeconfig\.json)$' -or
+        -not $seenUpdaterFiles.Add($name) -or
+        $sha256 -notmatch '^[0-9a-f]{64}$' -or
+        (($entry.size -isnot [long]) -and ($entry.size -isnot [int])) -or
+        $entry.size -lt 0 -or $entry.size -gt 1GB) {
+        throw "The full manifest contains an invalid updater file: $name"
     }
+    $localPath = Join-Path $publishDirectory $name
+    if (-not (Test-Path -LiteralPath $localPath -PathType Leaf)) {
+        throw "An updater file is missing from the publish directory: $name"
+    }
+    $localFile = Get-Item -LiteralPath $localPath
+    $localHash = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($localFile.Length -ne $entry.size -or $localHash -cne $sha256) {
+        throw "The updater file does not match the full manifest: $name"
+    }
+    $currentUpdaterFiles[$name] = $sha256
 }
 
 $installerName = "ChinaChessAssistant-$($manifest.version)-Setup.exe"
 $installerPath = Join-Path $artifactDirectory $installerName
-$legacyManifest = $null
+$legacyInstallerManifest = $null
 if ($PublishBootstrapInstaller) {
     if (-not (Test-Path -LiteralPath $installerManifestPath -PathType Leaf) -or
         -not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
         throw 'The bootstrap installer and its latest.json manifest must be built before publishing.'
     }
-    $legacyManifest = [IO.File]::ReadAllText(
+    $legacyInstallerManifest = [IO.File]::ReadAllText(
         $installerManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
     $installerHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $expectedInstallerUrl = "$expectedAssetPrefix$installerName"
-    if ($legacyManifest.version -cne $manifest.version -or
-        $legacyManifest.installerUrl -cne $expectedInstallerUrl -or
-        $legacyManifest.sha256 -cne $installerHash -or
-        [string]::IsNullOrWhiteSpace($legacyManifest.releaseNotes)) {
+    if ($legacyInstallerManifest.version -cne $manifest.version -or
+        $legacyInstallerManifest.installerUrl -cne $expectedInstallerUrl -or
+        $legacyInstallerManifest.sha256 -cne $installerHash -or
+        [string]::IsNullOrWhiteSpace($legacyInstallerManifest.releaseNotes)) {
         throw 'The bootstrap installer manifest does not match the versioned installer.'
     }
 }
 
 New-Item -ItemType Directory -Force -Path $temporaryDirectory | Out-Null
 try {
-    $previousTagOutput = Invoke-GitHubCli -Arguments @(
+    $previousTagOutput = @(Invoke-GitHubCli -Arguments @(
         'release', 'list', '--repo', $repository, '--limit', '1',
         '--exclude-drafts', '--exclude-pre-releases',
-        '--json', 'tagName', '--jq', '.[0].tagName // empty')
+        '--json', 'tagName', '--jq', '.[0].tagName // empty'))
     $previousTag = ''
-    if ($null -ne $previousTagOutput) {
-        $firstPreviousTag = $previousTagOutput | Select-Object -First 1
-        if ($null -ne $firstPreviousTag) {
-            $previousTag = ([string]$firstPreviousTag).Trim()
+    if ($previousTagOutput.Count -gt 0) {
+        $previousTag = ([string]$previousTagOutput[0]).Trim()
+    }
+
+    if ([string]::IsNullOrWhiteSpace($previousTag) -or $previousTag -eq 'null') {
+        if (-not (Test-Path -LiteralPath $baselineManifestPath -PathType Leaf)) {
+            throw "No published baseline or local previous full manifest was found for $tag."
+        }
+        $localBaseline = [IO.File]::ReadAllText(
+            $baselineManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($localBaseline.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+            [Version]::Parse($manifest.version) -le [Version]::Parse($localBaseline.version)) {
+            throw "Refusing to publish $tag without a newer local baseline."
+        }
+        $previousTagVersion = $localBaseline.version
+        $previousTag = "local baseline v$previousTagVersion"
+    }
+    elseif ($previousTag -notmatch '^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$' -or
+        [Version]::Parse($manifest.version) -le [Version]::Parse($Matches.version)) {
+        throw "Refusing to publish $tag without a newer published baseline."
+    }
+    else {
+        $previousTagVersion = $Matches.version
+    }
+    if (-not (Test-Path -LiteralPath $baselineManifestPath -PathType Leaf) -and
+        (Test-Path -LiteralPath $deltaManifestPath -PathType Leaf)) {
+        $candidateManifest = [IO.File]::ReadAllText(
+            $deltaManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -eq $candidateManifest.baseVersion -and
+            $candidateManifest.version -ceq $previousTagVersion -and
+            $candidateManifest.files -is [System.Array]) {
+            Copy-Item -LiteralPath $deltaManifestPath -Destination $baselineManifestPath
         }
     }
-    $existingAssetUrls = @{}
-    if (-not [string]::IsNullOrWhiteSpace($previousTag) -and $previousTag -ne 'null') {
-        if ($previousTag -notmatch '^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)$' -or
-            [Version]::Parse($manifest.version) -le [Version]::Parse($Matches.version)) {
-            throw "Refusing to publish $tag over the latest release $previousTag."
-        }
-        $previousManifestPath = Join-Path $temporaryDirectory 'previous-updates-latest.json'
-        $null = Invoke-GitHubCli -Arguments @(
-            'release', 'download', $previousTag, '--repo', $repository,
-            '--pattern', 'updates-latest.json', '--dir', $temporaryDirectory)
-        $downloadedManifestPath = Join-Path $temporaryDirectory 'updates-latest.json'
-        if (-not (Test-Path -LiteralPath $downloadedManifestPath -PathType Leaf)) {
-            throw "The previous release has no incremental manifest: $previousTag"
-        }
-        Move-Item -LiteralPath $downloadedManifestPath -Destination $previousManifestPath
-        $previousManifest = [IO.File]::ReadAllText(
-            $previousManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-        if ($previousManifest.files -isnot [System.Array] -or
-            $previousManifest.files.Count -lt 1 -or $previousManifest.files.Count -gt 512) {
-            throw "The previous release has an invalid incremental manifest: $previousTag"
-        }
-        foreach ($previousFile in $previousManifest.files) {
-            $previousHash = ([string]$previousFile.sha256).ToLowerInvariant()
-            $previousUrl = [string]$previousFile.url
-            if ($previousHash -notmatch '^[0-9a-f]{64}$' -or
-                $previousUrl -cnotmatch (
-                    '^https://github\.com/' + [Regex]::Escape($repository) +
-                    '/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/update-' +
-                    $previousHash + '\.blob$')) {
-                throw "The previous manifest contains an invalid asset URL for: $($previousFile.path)"
+    if (-not (Test-Path -LiteralPath $baselineManifestPath -PathType Leaf)) {
+        throw "The local previous full manifest is missing: $baselineManifestPath. Build the new release from the workstation holding the prior manifest."
+    }
+
+    $previousManifest = [IO.File]::ReadAllText(
+        $baselineManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($previousManifest.version -cne $previousTagVersion -or
+        $previousManifest.files -isnot [System.Array] -or
+        $previousManifest.files.Count -lt 1 -or $previousManifest.files.Count -gt 512) {
+        throw "The local baseline manifest does not match the latest release $previousTag."
+    }
+    $previousUpdaterFiles = @{}
+    if ($null -ne $previousManifest.updaterFiles) {
+        foreach ($entry in $previousManifest.updaterFiles) {
+            $name = [string]$entry.path
+            $sha256 = ([string]$entry.sha256).ToLowerInvariant()
+            if ($name -notmatch '^ChinaChessUpdater\.(exe|dll|deps\.json|runtimeconfig\.json)$' -or
+                $sha256 -notmatch '^[0-9a-f]{64}$' -or
+                $previousUpdaterFiles.ContainsKey($name)) {
+                throw "The local baseline contains an invalid updater file: $name"
             }
-            if (-not $existingAssetUrls.ContainsKey($previousHash)) {
-                $existingAssetUrls[$previousHash] = $previousUrl
+            $previousUpdaterFiles[$name] = $sha256
+        }
+    }
+    $updaterChanged = $currentUpdaterFiles.Count -ne $previousUpdaterFiles.Count
+    foreach ($name in $currentUpdaterFiles.Keys) {
+        if (-not $previousUpdaterFiles.ContainsKey($name) -or
+            $currentUpdaterFiles[$name] -cne $previousUpdaterFiles[$name]) {
+            $updaterChanged = $true
+        }
+    }
+    if ($updaterChanged -and -not $PublishBootstrapInstaller) {
+        throw 'The update helper changed. Build and publish a full bootstrap installer for this release.'
+    }
+    if (-not (Test-Path -LiteralPath $legacyUpdateManifestPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $deltaManifestPath -PathType Leaf)) {
+            throw "The frozen legacy full manifest is missing: $legacyUpdateManifestPath"
+        }
+        $legacyCandidate = [IO.File]::ReadAllText(
+            $deltaManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -ne $legacyCandidate.baseVersion -or
+            $legacyCandidate.version -cne $previousTagVersion -or
+            $legacyCandidate.files -isnot [System.Array]) {
+            throw "The frozen legacy full manifest is missing: $legacyUpdateManifestPath"
+        }
+        Copy-Item -LiteralPath $deltaManifestPath -Destination $legacyUpdateManifestPath
+    }
+    $legacyCandidate = [IO.File]::ReadAllText(
+        $legacyUpdateManifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($legacyCandidate.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+        [string]::IsNullOrWhiteSpace($legacyCandidate.releaseNotes) -or
+        $legacyCandidate.releaseNotes.Length -gt 4000 -or
+        $null -ne $legacyCandidate.baseVersion -or
+        $legacyCandidate.files -isnot [System.Array] -or
+        $legacyCandidate.files.Count -lt 1 -or $legacyCandidate.files.Count -gt 512) {
+        throw 'The frozen legacy manifest is not a full file inventory.'
+    }
+
+    $previousFilesByPath = @{}
+    foreach ($previousFile in $previousManifest.files) {
+        $previousPath = [string]$previousFile.path
+        $previousHash = ([string]$previousFile.sha256).ToLowerInvariant()
+        if (-not (Test-ManagedPath $previousPath) -or
+            $previousHash -notmatch '^[0-9a-f]{64}$' -or
+            $previousFilesByPath.ContainsKey($previousPath)) {
+            throw "The local baseline contains an invalid file entry: $previousPath"
+        }
+        $previousFilesByPath[$previousPath] = $previousFile
+    }
+
+    $currentFilesByPath = @{}
+    $changedFiles = [Collections.Generic.List[object]]::new()
+    $changedPaths = [Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $currentFiles) {
+        $currentFilesByPath[$file.Path] = $file
+        if (-not $previousFilesByPath.ContainsKey($file.Path) -or
+            ([string]$previousFilesByPath[$file.Path].sha256).ToLowerInvariant() -cne $file.Sha256) {
+            $changedFiles.Add($file)
+            $null = $changedPaths.Add($file.Path)
+        }
+    }
+    $deletedFiles = @(
+        foreach ($previousPath in $previousFilesByPath.Keys) {
+            if (-not $currentFilesByPath.ContainsKey($previousPath)) {
+                $previousPath
             }
         }
+    ) | Sort-Object
+    if ($changedFiles.Count + $deletedFiles.Count -gt 512) {
+        throw 'The generated incremental update exceeds the 512-file limit.'
     }
 
     $assetsToUpload = @{}
     foreach ($file in $currentFiles) {
-        $chosenUrl = $file.Url
-        if ($existingAssetUrls.ContainsKey($file.Sha256)) {
-            $chosenUrl = $existingAssetUrls[$file.Sha256]
-        }
-        $file.Entry.url = $chosenUrl
-        if (-not $existingAssetUrls.ContainsKey($file.Sha256) -and
+        $file.Entry.url = $file.Url
+        if ($changedPaths.Contains($file.Path) -and
             -not $assetsToUpload.ContainsKey($file.Sha256)) {
             $assetPath = Join-Path $temporaryDirectory "update-$($file.Sha256).blob"
             Copy-Item -LiteralPath $file.LocalPath -Destination $assetPath
@@ -192,34 +314,63 @@ try {
         }
     }
 
-    $manifestJson = $manifest | ConvertTo-Json -Depth 5
+    $deltaManifest = [ordered]@{
+        baseVersion = $previousTagVersion
+        version = $manifest.version
+        releaseNotes = $manifest.releaseNotes
+        files = @($changedFiles | ForEach-Object { $_.Entry })
+        deletedFiles = @($deletedFiles)
+    }
+    $deltaManifestJson = $deltaManifest | ConvertTo-Json -Depth 5
+    $fullManifestJson = $manifest | ConvertTo-Json -Depth 5
     $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
-    $releaseManifestPath = Join-Path $temporaryDirectory 'updates-latest.json'
-    [IO.File]::WriteAllText($releaseManifestPath, $manifestJson, $utf8WithoutBom)
-    [IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8WithoutBom)
+    $deltaAssetPath = Join-Path $temporaryDirectory 'updates-latest-delta.json'
+    $fullManifestAssetPath = Join-Path $temporaryDirectory 'release-manifest.json'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $deltaManifestPath) | Out-Null
+    [IO.File]::WriteAllText($deltaAssetPath, $deltaManifestJson, $utf8WithoutBom)
+    [IO.File]::WriteAllText($fullManifestAssetPath, $fullManifestJson, $utf8WithoutBom)
+    [IO.File]::WriteAllText($deltaManifestPath, $deltaManifestJson, $utf8WithoutBom)
+    [IO.File]::WriteAllText($releaseManifestPath, $fullManifestJson, $utf8WithoutBom)
     $installedManifestPath = Join-Path $publishDirectory 'release-manifest.json'
     if (Test-Path -LiteralPath $installedManifestPath -PathType Leaf) {
-        [IO.File]::WriteAllText($installedManifestPath, $manifestJson, $utf8WithoutBom)
+        [IO.File]::WriteAllText($installedManifestPath, $fullManifestJson, $utf8WithoutBom)
+    }
+    Write-Output "Changed files in delta: $($changedFiles.Count)"
+    Write-Output "Deleted files in delta: $($deletedFiles.Count)"
+    Write-Output "New content assets to upload: $($assetsToUpload.Count)"
+
+    $legacyManifestAssetPath = $null
+    if ($legacyUpdateManifestPath) {
+        $legacyManifestAssetPath = Join-Path $temporaryDirectory 'updates-latest.json'
+        Copy-Item -LiteralPath $legacyUpdateManifestPath -Destination $legacyManifestAssetPath -Force
     }
 
     $existingReleaseOutput = $null
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $existingReleaseOutput = & $gitHubCli.Source release view $tag --repo $repository 2>&1
+        $existingReleaseOutput = & $gitHubCli.Source release view $tag --repo $repository `
+            --json isDraft,assets 2>&1
         $existingReleaseExitCode = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     if ($existingReleaseExitCode -eq 0) {
-        throw "Release $tag already exists. Create a new version instead of replacing a published release."
+        $existingRelease = ($existingReleaseOutput -join "`n") | ConvertFrom-Json
+        if (-not $existingRelease.isDraft) {
+            throw "Refusing to modify $tag because it is not a draft."
+        }
+        if ($existingRelease.assets.Count -gt 0) {
+            throw "Draft $tag already has assets. Remove them manually before running this script; the script never deletes GitHub assets."
+        }
     }
-
-    $null = Invoke-GitHubCli -Arguments @(
-        'release', 'create', $tag, '--repo', $repository, '--target', $TargetBranch,
-        '--title', "ChinaChessAssistant $($manifest.version)",
-        '--notes', [string]$manifest.releaseNotes, '--draft')
+    else {
+        $null = Invoke-GitHubCli -Arguments @(
+            'release', 'create', $tag, '--repo', $repository, '--target', $TargetBranch,
+            '--title', "ChinaChessAssistant $($manifest.version)",
+            '--notes', [string]$manifest.releaseNotes, '--draft')
+    }
 
     $assetPaths = @($assetsToUpload.Values | Sort-Object)
     for ($offset = 0; $offset -lt $assetPaths.Count; $offset += 20) {
@@ -234,13 +385,16 @@ try {
             'release', 'upload', $tag, '--repo', $repository,
             $installerPath, $installerManifestPath)
     }
-    $null = Invoke-GitHubCli -Arguments @(
-        'release', 'upload', $tag, '--repo', $repository, $releaseManifestPath)
+    $manifestAssets = @($deltaAssetPath, $fullManifestAssetPath)
+    if ($legacyManifestAssetPath) {
+        $manifestAssets += $legacyManifestAssetPath
+    }
+    $null = Invoke-GitHubCli -Arguments (@(
+        'release', 'upload', $tag, '--repo', $repository) + $manifestAssets)
     $null = Invoke-GitHubCli -Arguments @(
         'release', 'edit', $tag, '--repo', $repository, '--draft=false')
 
-    Write-Output "Published GitHub release $tag with $($currentFiles.Count) managed files."
-    Write-Output "Uploaded changed content assets: $($assetsToUpload.Count)"
+    Write-Output "Published GitHub release $tag with $($changedFiles.Count) changed files."
     if ($PublishBootstrapInstaller) {
         Write-Output "Published bootstrap installer: $installerName"
     }

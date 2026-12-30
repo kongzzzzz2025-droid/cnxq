@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.35"
+  #define AppVersion "1.0.55"
 #endif
 
 #ifndef PublishDir
@@ -8,6 +8,14 @@
 
 #ifndef ArtifactDir
   #define ArtifactDir "..\artifacts"
+#endif
+
+#ifndef RuntimeInstallerPath
+  #define RuntimeInstallerPath "..\net8\windowsdesktop-runtime-8.0.34-win-x64.exe"
+#endif
+
+#ifndef RuntimeInstallerName
+  #define RuntimeInstallerName "windowsdesktop-runtime-8.0.34-win-x64.exe"
 #endif
 
 [Setup]
@@ -41,6 +49,7 @@ Name: "startup"; Description: "Start the assistant when I sign in to Windows"; G
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "ChinaChessUpdater.exe;release-manifest.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PublishDir}\ChinaChessUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PublishDir}\release-manifest.json"; DestDir: "{app}\Data\Updates"; DestName: "installed-manifest.json"; Flags: ignoreversion
+Source: "{#RuntimeInstallerPath}"; DestDir: "{tmp}"; DestName: "{#RuntimeInstallerName}"; Flags: dontcopy
 
 [Dirs]
 Name: "{app}\Data"; Permissions: users-modify
@@ -54,7 +63,7 @@ Name: "{userdesktop}\象棋助手.lnk"; Filename: "{app}\ChinaChessAssistant.exe
 Name: "{userstartup}\象棋助手.lnk"; Filename: "{app}\ChinaChessAssistant.exe"; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
-Filename: "{app}\ChinaChessAssistant.exe"; Description: "Launch 象棋助手 · XQ Sight"; Flags: postinstall nowait
+Filename: "{app}\ChinaChessAssistant.exe"; Description: "Launch 象棋助手 · XQ Sight"; Flags: postinstall nowait; Check: CanLaunchApplication
 
 [Code]
 const
@@ -62,6 +71,41 @@ const
 
 var
   ForcedUpdate: Boolean;
+  RuntimeRestartRequired: Boolean;
+
+function IsDotNet8DesktopRuntimeInstalled(): Boolean;
+var
+  DotNetRoot: string;
+  FindRec: TFindRec;
+begin
+  DotNetRoot := ExpandConstant('{pf64}\dotnet');
+  RegQueryStringValue(
+    HKLM64,
+    'SOFTWARE\dotnet\Setup\InstalledVersions\x64',
+    'InstallLocation',
+    DotNetRoot);
+  Result := False;
+  if FindFirst(
+       AddBackslash(DotNetRoot) + 'shared\Microsoft.WindowsDesktop.App\8.0.*',
+       FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+           FileExists(
+             AddBackslash(DotNetRoot) +
+             'shared\Microsoft.WindowsDesktop.App\' +
+             FindRec.Name + '\PresentationFramework.dll') then
+        begin
+          Result := True;
+          break;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
 
 function InitializeSetup(): Boolean;
 begin
@@ -76,6 +120,60 @@ begin
   else if not DirExists('D:\') then
     MsgBox('The default installation drive D: is not available. Use Browse on the next page to choose another folder.',
       mbInformation, MB_OK);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RuntimeInstallerPath: string;
+  ResultCode: Integer;
+begin
+  Result := '';
+  NeedsRestart := False;
+  if IsDotNet8DesktopRuntimeInstalled() then
+    Exit;
+
+  if MsgBox(
+       '未检测到 .NET 8 桌面运行环境。安装主程序前需要先安装此运行环境，系统可能会显示管理员权限确认。现在安装吗？',
+       mbConfirmation, MB_YESNO) <> IDYES then
+  begin
+    Result := '.NET 8 桌面运行环境尚未安装，无法继续安装象棋助手。';
+    Exit;
+  end;
+
+  ExtractTemporaryFile('{#RuntimeInstallerName}');
+  RuntimeInstallerPath := ExpandConstant('{tmp}\{#RuntimeInstallerName}');
+  if not Exec(
+       RuntimeInstallerPath,
+       '/install /passive /norestart',
+       '',
+       SW_SHOWNORMAL,
+       ewWaitUntilTerminated,
+       ResultCode) then
+  begin
+    Result := '无法启动 .NET 8 桌面运行环境安装程序。';
+    Exit;
+  end;
+
+  if (ResultCode <> 0) and (ResultCode <> 3010) and (ResultCode <> 1641) and
+     not IsDotNet8DesktopRuntimeInstalled() then
+  begin
+    Result := Format('.NET 8 桌面运行环境安装失败，安装程序退出代码：%d。', [ResultCode]);
+    Exit;
+  end;
+
+  if (ResultCode = 3010) or (ResultCode = 1641) then
+  begin
+    NeedsRestart := True;
+    RuntimeRestartRequired := True;
+    Exit;
+  end;
+  if not IsDotNet8DesktopRuntimeInstalled() then
+    Result := '.NET 8 桌面运行环境安装后仍未检测到，请完成系统重启后重新运行安装程序。';
+end;
+
+function CanLaunchApplication(): Boolean;
+begin
+  Result := not RuntimeRestartRequired;
 end;
 
 procedure InitializeWizard();

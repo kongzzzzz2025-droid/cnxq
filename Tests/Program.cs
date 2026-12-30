@@ -103,9 +103,11 @@ internal static class Program
         TestSingleInstanceGuard();
         TestUpdateManifestValidation();
         TestIncrementalManifestValidation();
+        TestIncrementalCheckRejectsWrongBaseVersion();
         TestIncrementalDownloadOnlyChangedFiles();
         TestIncrementalHashMismatchCleansStaging();
         TestUpdateHelperAppliesIncrementalFilesAndPreservesData();
+        TestUpdateHelperRejectsWrongBaseVersion();
         TestUpdateHelperRollsBackPartialFailure();
         TestLatestUpdateCheckIsSilent();
         TestUpdateInstallerUriValidation();
@@ -2412,7 +2414,7 @@ internal static class Program
         if (UpdateService.ManifestUrl !=
             "https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.0.53/latest.json" ||
             UpdateService.IncrementalManifestUrl !=
-            "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest.json")
+            "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json")
             throw new InvalidOperationException("The update manifest URL does not match the published download location.");
         const string validJson =
             "{\"version\":\"1.2.3\",\"installerUrl\":\"https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.2.3/ChinaChessAssistant-1.2.3-Setup.exe\"," +
@@ -2453,14 +2455,23 @@ internal static class Program
         const string sha256 =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         var validJson =
-            "{\"version\":\"1.2.3\",\"releaseNotes\":\"Incremental release.\",\"files\":[" +
+            "{\"baseVersion\":\"1.2.2\",\"version\":\"1.2.3\",\"releaseNotes\":\"Incremental release.\",\"deletedFiles\":[],\"files\":[" +
             "{\"path\":\"Pikafish/pikafish.nnue\",\"sha256\":\"" + sha256 +
             "\",\"size\":12,\"url\":\"https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.2.3/update-" +
             sha256 + ".blob\"}]}";
         var manifest = UpdateService.ParseIncrementalManifest(Encoding.UTF8.GetBytes(validJson));
-        if (manifest.Version != "1.2.3" || manifest.Files.Count != 1)
+        if (manifest.BaseVersion != "1.2.2" || manifest.Version != "1.2.3" ||
+            manifest.Files.Count != 1 || manifest.DeletedFiles.Count != 0)
             throw new InvalidOperationException("A valid incremental update manifest was not parsed.");
 
+        AssertInvalid(validJson.Replace(
+            "\"baseVersion\":\"1.2.2\"", "\"baseVersion\":\"1.2.3\"", StringComparison.Ordinal));
+        AssertInvalid(validJson.Replace(
+            "\"deletedFiles\":[]", "\"deletedFiles\":[\"Pikafish/pikafish.nnue\"]",
+            StringComparison.Ordinal));
+        AssertInvalid(validJson.Replace(
+            "\"deletedFiles\":[]", "\"deletedFiles\":[\"../outside\"]",
+            StringComparison.Ordinal));
         AssertInvalid(validJson.Replace(
             "Pikafish/pikafish.nnue", "../outside.nnue", StringComparison.Ordinal));
         AssertInvalid(validJson.Replace(
@@ -2472,7 +2483,8 @@ internal static class Program
             StringComparison.Ordinal));
         AssertInvalid(validJson.Replace(".blob\"", ".blob?download=1\"", StringComparison.Ordinal));
         AssertInvalid(validJson.Replace("1.2.3", "1.2.3.4", StringComparison.Ordinal));
-        AssertInvalid("{\"version\":\"1.2.3\",\"releaseNotes\":\"x\",\"files\":[null]}");
+        AssertInvalid(
+            "{\"baseVersion\":\"1.2.2\",\"version\":\"1.2.3\",\"releaseNotes\":\"x\",\"deletedFiles\":[],\"files\":[null]}");
 
         static void AssertInvalid(string json)
         {
@@ -2489,11 +2501,45 @@ internal static class Program
         }
     }
 
+    private static void TestIncrementalCheckRejectsWrongBaseVersion()
+    {
+        var currentVersion = new UpdateService().CurrentVersion;
+        var wrongBaseVersion = new Version(
+            currentVersion.Major,
+            currentVersion.Minor,
+            Math.Max(0, currentVersion.Build - 1)).ToString(3);
+        var targetVersion = new Version(
+            currentVersion.Major,
+            currentVersion.Minor,
+            currentVersion.Build + 1).ToString(3);
+        var manifestJson = JsonSerializer.Serialize(new
+        {
+            baseVersion = wrongBaseVersion,
+            version = targetVersion,
+            releaseNotes = "Incremental release.",
+            files = Array.Empty<object>(),
+            deletedFiles = Array.Empty<string>()
+        });
+        using var client = new HttpClient(new FixedResponseHandler(
+            Encoding.UTF8.GetBytes(manifestJson)));
+        try
+        {
+            new UpdateService(manifestClient: client)
+                .CheckForIncrementalUpdateAsync()
+                .GetAwaiter().GetResult();
+            throw new InvalidOperationException(
+                "An update based on a different installed version was accepted.");
+        }
+        catch (InvalidDataException exception) when (
+            exception.Message.Contains("请先安装对应的完整安装包", StringComparison.Ordinal))
+        {
+        }
+    }
+
     private static void TestIncrementalDownloadOnlyChangedFiles()
     {
         var unchangedPayload = Encoding.UTF8.GetBytes("unchanged");
         var changedPayload = Encoding.UTF8.GetBytes("new contents");
-        var unchangedHash = Convert.ToHexString(SHA256.HashData(unchangedPayload));
         var changedHash = Convert.ToHexString(SHA256.HashData(changedPayload));
         var installRoot = Path.Combine(
             TestTemporaryDirectoryRoot, $"china-chess-incremental-{Guid.NewGuid():N}");
@@ -2501,20 +2547,23 @@ internal static class Program
         var unchangedPath = Path.Combine(installRoot, "ChinaChessAssistant.dll");
         Directory.CreateDirectory(installRoot);
         File.WriteAllBytes(unchangedPath, unchangedPayload);
-        using var client = new HttpClient(new FixedResponseHandler(changedPayload));
+        var handler = new FixedResponseHandler(changedPayload);
+        using var client = new HttpClient(handler);
         var service = new UpdateService(installerClient: client);
         var manifest = new IncrementalReleaseManifest(
+            "1.2.2",
             "1.2.3",
             "Incremental release.",
             new[]
             {
                 new IncrementalFileManifest(
-                    "ChinaChessAssistant.dll", unchangedHash, unchangedPayload.Length,
-                    CreateGitHubUpdateAssetUrl(unchangedHash)),
-                new IncrementalFileManifest(
                     "Pikafish/pikafish.nnue", changedHash, changedPayload.Length,
+                    CreateGitHubUpdateAssetUrl(changedHash)),
+                new IncrementalFileManifest(
+                    "Assets/shared.nnue", changedHash, changedPayload.Length,
                     CreateGitHubUpdateAssetUrl(changedHash))
-            });
+            },
+            Array.Empty<string>());
         var progress = new RecordingProgress<InstallerDownloadProgress>();
         try
         {
@@ -2538,11 +2587,16 @@ internal static class Program
                 .GetAwaiter().GetResult();
             var stagedChangedFile = Path.Combine(
                 stageRoot, "files", "Pikafish", "pikafish.nnue");
+            var stagedDuplicateBlob = Path.Combine(stageRoot, "files", "Assets", "shared.nnue");
             if (downloadedBytes != changedPayload.Length ||
+                manifest.Files.Count != 2 ||
+                handler.RequestCount != 1 ||
                 !File.Exists(stagedChangedFile) ||
+                !File.Exists(stagedDuplicateBlob) ||
                 File.Exists(Path.Combine(stageRoot, "files", "ChinaChessAssistant.dll")) ||
                 File.Exists(Path.Combine(stageRoot, "files", "pikafish.nnue")) ||
                 !File.ReadAllBytes(stagedChangedFile).SequenceEqual(changedPayload) ||
+                !File.ReadAllBytes(stagedDuplicateBlob).SequenceEqual(changedPayload) ||
                 !File.ReadAllBytes(unchangedPath).SequenceEqual(unchangedPayload) ||
                 progress.Values.Count == 0 || !progress.Values[^1].IsVerifying)
                 throw new InvalidOperationException(
@@ -2565,6 +2619,7 @@ internal static class Program
         Directory.CreateDirectory(installRoot);
         using var client = new HttpClient(new FixedResponseHandler(payload));
         var manifest = new IncrementalReleaseManifest(
+            "1.2.2",
             "1.2.3",
             "Incremental release.",
             new[]
@@ -2572,7 +2627,8 @@ internal static class Program
                 new IncrementalFileManifest(
                     "ChinaChessAssistant.dll", expectedHash, payload.Length,
                     CreateGitHubUpdateAssetUrl(expectedHash))
-            });
+            },
+            Array.Empty<string>());
         try
         {
             try
@@ -2615,23 +2671,18 @@ internal static class Program
         File.WriteAllBytes(removedRuntimePath, Encoding.UTF8.GetBytes("retired runtime file"));
         File.WriteAllText(userDataPath, "{\"engine\":\"user-choice\"}");
 
-        var previousManifest = new ChinaChessUpdater.ReleaseManifest(
-            "1.0.0",
-            "Previous release.",
-            new[]
-            {
-                CreateUpdateManifestFile("ChinaChessAssistant.dll", originalApp),
-                CreateUpdateManifestFile(
-                    "runtime/removed-runtime.dll",
-                    Encoding.UTF8.GetBytes("retired runtime file"))
-            });
+        var previousManifest = new ChinaChessUpdater.InstalledReleaseManifest("1.0.0");
         var nextFiles = new[]
         {
             CreateUpdateManifestFile("ChinaChessAssistant.dll", updatedApp),
             CreateUpdateManifestFile("runtime/new-runtime.dll", newRuntimeFile)
         };
         var nextManifest = new ChinaChessUpdater.ReleaseManifest(
-            "1.0.1", "Updated release.", nextFiles);
+            "1.0.0",
+            "1.0.1",
+            "Updated release.",
+            nextFiles,
+            new[] { "runtime/removed-runtime.dll" });
         Directory.CreateDirectory(updatesRoot);
         File.WriteAllText(installedManifestPath, JsonSerializer.Serialize(previousManifest));
         WriteStagedRelease(stageRoot, nextManifest,
@@ -2642,7 +2693,7 @@ internal static class Program
         {
             _ = ChinaChessUpdater.Program.ApplyUpdate(
                 installRoot, stageRoot, installedManifestPath);
-            var installed = JsonSerializer.Deserialize<ChinaChessUpdater.ReleaseManifest>(
+            var installed = JsonSerializer.Deserialize<ChinaChessUpdater.InstalledReleaseManifest>(
                 File.ReadAllText(installedManifestPath));
             var actionRecord = JsonSerializer.Deserialize<ChinaChessUpdater.UpdateActionRecord>(
                 File.ReadAllText(Path.Combine(updatesRoot, "last-update-actions.json")),
@@ -2669,6 +2720,51 @@ internal static class Program
         }
     }
 
+    private static void TestUpdateHelperRejectsWrongBaseVersion()
+    {
+        var installRoot = Path.Combine(
+            TestTemporaryDirectoryRoot, $"china-chess-helper-base-{Guid.NewGuid():N}");
+        var updatesRoot = Path.Combine(installRoot, "Data", "Updates");
+        var installedManifestPath = Path.Combine(updatesRoot, "installed-manifest.json");
+        var stageRoot = Path.Combine(updatesRoot, "staging", Guid.NewGuid().ToString("N"));
+        var originalApp = Encoding.UTF8.GetBytes("original application file");
+        Directory.CreateDirectory(installRoot);
+        Directory.CreateDirectory(updatesRoot);
+        File.WriteAllBytes(Path.Combine(installRoot, "ChinaChessAssistant.dll"), originalApp);
+        File.WriteAllText(
+            installedManifestPath,
+            JsonSerializer.Serialize(new ChinaChessUpdater.InstalledReleaseManifest("1.0.0")));
+        var manifest = new ChinaChessUpdater.ReleaseManifest(
+            "0.9.9",
+            "1.0.1",
+            "Wrong base.",
+            Array.Empty<ChinaChessUpdater.ManifestFile>(),
+            Array.Empty<string>());
+        WriteStagedRelease(stageRoot, manifest);
+
+        try
+        {
+            try
+            {
+                _ = ChinaChessUpdater.Program.ApplyUpdate(
+                    installRoot, stageRoot, installedManifestPath);
+                throw new InvalidOperationException("An update with the wrong base version was accepted.");
+            }
+            catch (InvalidDataException)
+            {
+                if (!File.ReadAllBytes(Path.Combine(installRoot, "ChinaChessAssistant.dll"))
+                        .SequenceEqual(originalApp))
+                    throw new InvalidOperationException(
+                        "A rejected update changed installed files.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(installRoot))
+                Directory.Delete(installRoot, recursive: true);
+        }
+    }
+
     private static void TestUpdateHelperRollsBackPartialFailure()
     {
         var installRoot = Path.Combine(
@@ -2685,17 +2781,14 @@ internal static class Program
         File.WriteAllBytes(Path.Combine(installRoot, "ChinaChessAssistant.dll"), originalApp);
         File.WriteAllText(userDataPath, "{\"engine\":\"user-choice\"}");
 
-        var previousManifest = new ChinaChessUpdater.ReleaseManifest(
-            "1.0.0",
-            "Previous release.",
-            new[] { CreateUpdateManifestFile("ChinaChessAssistant.dll", originalApp) });
+        var previousManifest = new ChinaChessUpdater.InstalledReleaseManifest("1.0.0");
         var nextFiles = new[]
         {
             CreateUpdateManifestFile("ChinaChessAssistant.dll", updatedApp),
             CreateUpdateManifestFile("blocked/runtime.dll", blockedFilePayload)
         };
         var nextManifest = new ChinaChessUpdater.ReleaseManifest(
-            "1.0.1", "Updated release.", nextFiles);
+            "1.0.0", "1.0.1", "Updated release.", nextFiles, Array.Empty<string>());
         Directory.CreateDirectory(updatesRoot);
         File.WriteAllText(installedManifestPath, JsonSerializer.Serialize(previousManifest));
         WriteStagedRelease(stageRoot, nextManifest,
@@ -2714,7 +2807,7 @@ internal static class Program
             catch (Exception exception) when (
                 exception is IOException or UnauthorizedAccessException)
             {
-                var installed = JsonSerializer.Deserialize<ChinaChessUpdater.ReleaseManifest>(
+                var installed = JsonSerializer.Deserialize<ChinaChessUpdater.InstalledReleaseManifest>(
                     File.ReadAllText(installedManifestPath));
                 if (installed?.Version != "1.0.0" ||
                     !File.ReadAllBytes(Path.Combine(installRoot, "ChinaChessAssistant.dll"))
@@ -2771,8 +2864,10 @@ internal static class Program
         var version = updateService.CurrentVersion.ToString(3);
         var manifestJson = JsonSerializer.Serialize(new
         {
+            baseVersion = "1.0.0",
             version,
             releaseNotes = "Current release.",
+            deletedFiles = Array.Empty<string>(),
             files = new[]
             {
                 new
@@ -7827,14 +7922,19 @@ internal static class Program
 
     private sealed class FixedResponseHandler(byte[] payload) : HttpMessageHandler
     {
+        internal int RequestCount { get; private set; }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
-            CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent(payload),
                 RequestMessage = request
             });
+        }
     }
 
     private sealed class CountingRequestHandler : HttpMessageHandler

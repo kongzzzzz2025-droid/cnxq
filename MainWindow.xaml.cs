@@ -638,8 +638,8 @@ public partial class MainWindow : Window
             SetUpdateDownloadControls(visible: true);
             UpdateDownloadProgressBar.Visibility = Visibility.Visible;
             UpdateDownloadProgressBar.IsIndeterminate = true;
-            UpdateStatusText.Text = $"正在准备 v{manifest.Version} 增量更新";
-            UpdateStatusText.ToolTip = "仅下载本机缺失或内容已变化的文件；校验后由更新助手安全替换。";
+            UpdateStatusText.Text = $"正在准备 v{manifest.Version} 更新";
+            UpdateStatusText.ToolTip = "仅下载本次更新清单文件；校验后由更新助手安全替换。";
             var downloadProgress = new Progress<InstallerDownloadProgress>(ShowUpdateDownloadProgress);
             updateStageDirectory = Path.Combine(updateDirectory, "staging", Guid.NewGuid().ToString("N"));
             var installDirectory = Path.GetFullPath(AppContext.BaseDirectory);
@@ -707,19 +707,25 @@ public partial class MainWindow : Window
         {
             var updateReady = updateStageDirectory is not null &&
                 Directory.Exists(updateStageDirectory);
+            var fullInstallerRequired = exception is InvalidDataException &&
+                exception.Message.Contains("请先安装对应的完整安装包", StringComparison.Ordinal);
             UpdateStatusText.Text = updateReady
                 ? "更新助手未启动 · 已校验的增量文件已保留"
-                : "更新检查失败";
+                : fullInstallerRequired ? "需要完整安装包" : "更新检查失败";
             UpdateStatusText.ToolTip = updateReady
                 ? $"暂存目录：{updateStageDirectory}{Environment.NewLine}{exception.Message}"
                 : exception.Message;
-            if (showNoUpdate || updateReady)
+            if (showNoUpdate || updateReady || fullInstallerRequired)
             {
                 var errorDialog = new UpdateDialog(
-                    updateReady ? "更新助手未启动" : "更新检查失败",
+                    updateReady
+                        ? "更新助手未启动"
+                        : fullInstallerRequired ? "需要完整安装包" : "更新检查失败",
                     updateReady
                         ? "已下载并校验增量文件，但 Windows 未能启动更新助手。暂存文件已保留；关闭此窗口后可检查更新并重试。"
-                        : "无法检查或安装更新。",
+                        : fullInstallerRequired
+                            ? "此增量包不适用于当前版本。请先安装对应的完整安装包，再继续更新。"
+                            : "无法检查或安装更新。",
                     releaseNotes: UpdateStatusText.ToolTip as string,
                     confirmText: "知道了");
                 errorDialog.Owner = this;
