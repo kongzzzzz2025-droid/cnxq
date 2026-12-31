@@ -1,4 +1,5 @@
 using ChinaChessAssistant;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
@@ -23,6 +24,12 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--fake-pikafish")
         {
             RunFakePikafish(args);
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "--performance-baseline")
+        {
+            RunPerformanceBaseline();
             return;
         }
 
@@ -188,6 +195,95 @@ internal static class Program
         TestMpOpeningSamples();
         TestVision();
         Console.WriteLine("Engine and vision smoke tests passed.");
+    }
+
+    private static void RunPerformanceBaseline()
+    {
+        var process = Process.GetCurrentProcess();
+        var startupDirectory = Path.Combine(
+            TestTemporaryDirectoryRoot, $"performance-baseline-{Guid.NewGuid():N}");
+        var startupTimer = Stopwatch.StartNew();
+        var startupAllocationStart = GC.GetAllocatedBytesForCurrentThread();
+        var window = new MainWindow(
+            new PositionRecordStore(Path.Combine(startupDirectory, "position.json")));
+        startupTimer.Stop();
+        var startupAllocatedBytes =
+            GC.GetAllocatedBytesForCurrentThread() - startupAllocationStart;
+        Console.WriteLine(
+            $"MainWindow construction: {startupTimer.Elapsed.TotalMilliseconds:F1} ms, " +
+            $"{startupAllocatedBytes / 1024.0 / 1024.0:F2} MiB allocated");
+        try
+        {
+            var closeFrame = new System.Windows.Threading.DispatcherFrame();
+            window.Closed += (_, _) => closeFrame.Continue = false;
+            window.Close();
+            System.Windows.Threading.Dispatcher.PushFrame(closeFrame);
+        }
+        finally
+        {
+            if (Directory.Exists(startupDirectory))
+                Directory.Delete(startupDirectory, recursive: true);
+        }
+
+        var vision = new BoardVision(null, glyphRecognizer: null);
+        foreach (var fileName in new[] { "basic1.png", "basic2.png" })
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "mp", fileName);
+            BitmapFrame image;
+            using (var stream = File.OpenRead(path))
+                image = BitmapFrame.Create(
+                    stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            image.Freeze();
+            Measure(
+                $"BoardVision.Read {fileName}",
+                () => vision.Read(
+                    image, out _, out _, out _, out _, out _, out _, out _),
+                warmupCount: 1,
+                iterationCount: 5);
+            var baseline = XiangqiEngine.StartingPosition();
+            var bottomSideIsBlack = fileName == "basic2.png";
+            Measure(
+                $"BoardVision.Read incremental {fileName}",
+                () => vision.Read(
+                    image, out _, out _, out _, out _, out _, out _,
+                    trustedBaseline: baseline,
+                    bottomSideIsBlackOverride: bottomSideIsBlack),
+                warmupCount: 1,
+                iterationCount: 5);
+        }
+
+        var engine = new XiangqiEngine();
+        var position = XiangqiEngine.StartingPosition();
+        engine.AnalyzeBestMove(position, 1, timeLimitMilliseconds: 30_000, maximumDepth: 2);
+        Measure(
+            "XiangqiEngine depth 4",
+            () => engine.AnalyzeBestMove(
+                position, 1, timeLimitMilliseconds: 30_000, maximumDepth: 4),
+            warmupCount: 0,
+            iterationCount: 3);
+        Console.WriteLine(
+            $"Process working set: {process.WorkingSet64 / 1024.0 / 1024.0:F1} MiB");
+    }
+
+    private static void Measure(
+        string name,
+        Action action,
+        int warmupCount,
+        int iterationCount)
+    {
+        for (var index = 0; index < warmupCount; index++)
+            action();
+
+        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        var timer = Stopwatch.StartNew();
+        for (var index = 0; index < iterationCount; index++)
+            action();
+        timer.Stop();
+        var allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        Console.WriteLine(
+            $"{name}: {timer.Elapsed.TotalMilliseconds / iterationCount:F1} ms/op, " +
+            $"{allocatedBytes / 1024.0 / 1024.0 / iterationCount:F2} MiB/op " +
+            $"({iterationCount} measured iterations)");
     }
 
     private static void ExportGlyphMasks(

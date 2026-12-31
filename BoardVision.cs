@@ -73,6 +73,14 @@ internal sealed class BoardVision
     private const int MaximumLearnedSampleImprovement = 16;
     private const double MinimumRimRemovedScoreImprovement = 0.05;
     private const int RimAngles = 32;
+    private static readonly (double Cos, double Sin)[] RimAngleVectors =
+        Enumerable.Range(0, RimAngles)
+            .Select(angle =>
+            {
+                var radians = angle * Math.PI * 2 / RimAngles;
+                return (Math.Cos(radians), Math.Sin(radians));
+            })
+            .ToArray();
     private const double MinRimContrast = 28;
     private const int GlyphRimProbeAngles = 64;
     private const int MinimumGlyphRimProbeCoverage = 8;
@@ -107,6 +115,7 @@ internal sealed class BoardVision
         List<(int X, int Y)> OriginalBlack,
         List<(int X, int Y)> CoreRed,
         List<(int X, int Y)> CoreBlack);
+    private static readonly ForegroundPixels EmptyForeground = new([], [], [], [], [], []);
     internal readonly record struct GlyphMaskQuality(
         int ForegroundPixels,
         int CropEdgePixels,
@@ -168,9 +177,7 @@ internal sealed class BoardVision
 
     public static Rect? FindBoardArea(BitmapSource bitmap)
     {
-        var image = bitmap.Format == PixelFormats.Bgra32
-            ? bitmap
-            : new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+        var image = EnsureBgra32(bitmap);
         using var pixelBuffer = new RentedPixelBuffer(image);
         var pixels = pixelBuffer.Pixels;
         var warmRows = new int[image.PixelHeight];
@@ -315,9 +322,7 @@ internal sealed class BoardVision
             PieceClassificationStrategy.OcrVisualWithPieceCountConstraints;
         classificationScores = new Dictionary<int, Dictionary<char, double>>();
         sideOrientationIsReliable = false;
-        var image = bitmap.Format == PixelFormats.Bgra32
-            ? bitmap
-            : new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+        var image = EnsureBgra32(bitmap);
         using var pixelBuffer = new RentedPixelBuffer(image);
         var pixels = pixelBuffer.Pixels;
         var board = new char[90];
@@ -367,14 +372,16 @@ internal sealed class BoardVision
             var x = (int)Math.Round(offsetX + col * pitchX);
             var y = (int)Math.Round(offsetY + row * pitchY);
             var square = row * 9 + col;
-            var rim = FindDiscRim(pixels, image.PixelWidth, image.PixelHeight, x, y, minPitch);
-            rimBySquare[square] = rim;
             var centerX = x;
             var centerY = y;
             var evidenceRadius = Math.Max(5, minPitch * 0.30);
             centerEvidenceBySquare[square] = CollectForegroundPixels(
                 pixels, image.PixelWidth, image.PixelHeight, centerX, centerY,
                 evidenceRadius, minPitch * 0.035);
+            if (!HasForeground(centerEvidenceBySquare[square], minRedPixels, minBlackPixels))
+                continue;
+            rimBySquare[square] = FindDiscRim(
+                pixels, image.PixelWidth, image.PixelHeight, x, y, minPitch);
         }
         var referenceRadii = Enumerable.Range(0, 90)
             .Where(square => rimBySquare[square].Found &&
@@ -403,6 +410,13 @@ internal sealed class BoardVision
             centerEvidenceBySquare[square] = CollectForegroundPixels(
                 pixels, image.PixelWidth, image.PixelHeight, centerX, centerY,
                 Math.Max(5, minPitch * 0.30), minPitch * 0.035);
+            if (!HasForeground(centerEvidenceBySquare[square], minRedPixels, minBlackPixels))
+            {
+                foregroundBySquare[square] = EmptyForeground;
+                if (diagnosticForegroundBySquare is not null)
+                    diagnosticForegroundBySquare[square] = EmptyForeground;
+                continue;
+            }
             var glyphRadius = Math.Max(5, minPitch * (minPitch < 70 ? 0.36 : 0.30));
             foregroundBySquare[square] = CollectForegroundPixels(
                 pixels, image.PixelWidth, image.PixelHeight, centerX, centerY, glyphRadius,
@@ -1062,10 +1076,8 @@ internal sealed class BoardVision
                 {
                     var axisOffset = angle % 8;
                     if (Math.Min(axisOffset, 8 - axisOffset) <= 1) continue;
-
-                    var radians = angle * Math.PI * 2 / angleCount;
-                    var cos = Math.Cos(radians);
-                    var sin = Math.Sin(radians);
+                    var cos = RimAngleVectors[angle].Cos;
+                    var sin = RimAngleVectors[angle].Sin;
                     var inside = PixelAt(
                         pixels, imageWidth, imageHeight,
                         x + offsetX + cos * pitch * (radius - innerOffset),
@@ -1163,33 +1175,68 @@ internal sealed class BoardVision
         var mask = gridMaskWidth > 0
             ? Math.Max(1, (int)Math.Round(gridMaskWidth))
             : 0;
-        var samples = new List<(int X, int Y, int Offset, double Luma)>();
-        for (var py = Math.Max(0, centerY - integerRadius); py <= Math.Min(imageHeight - 1, centerY + integerRadius); py++)
-        for (var px = Math.Max(0, centerX - integerRadius); px <= Math.Min(imageWidth - 1, centerX + integerRadius); px++)
+        var sampleSide = checked(integerRadius * 2 + 1);
+        var lumas = ArrayPool<double>.Shared.Rent(checked(sampleSide * sampleSide));
+        double backgroundLuma;
+        try
         {
-            if (mask > 0 && (Math.Abs(px - centerX) <= mask || Math.Abs(py - centerY) <= mask))
-                continue;
-            var dx = (px - centerX) / radius;
-            var dy = (py - centerY) / radius;
-            if (dx * dx + dy * dy > 0.82) continue;
-            var at = (py * imageWidth + px) * 4;
-            samples.Add((px, py, at, GrayLevel(pixels, at)));
+            var sampleCount = 0;
+            for (var py = Math.Max(0, centerY - integerRadius);
+                 py <= Math.Min(imageHeight - 1, centerY + integerRadius);
+                 py++)
+            for (var px = Math.Max(0, centerX - integerRadius);
+                 px <= Math.Min(imageWidth - 1, centerX + integerRadius);
+                 px++)
+            {
+                if (mask > 0 &&
+                    (Math.Abs(px - centerX) <= mask || Math.Abs(py - centerY) <= mask))
+                    continue;
+                var dx = (px - centerX) / radius;
+                var dy = (py - centerY) / radius;
+                if (dx * dx + dy * dy > 0.82) continue;
+                var at = (py * imageWidth + px) * 4;
+                lumas[sampleCount++] = GrayLevel(pixels, at);
+            }
+
+            Array.Sort(lumas, 0, sampleCount);
+            var middle = sampleCount / 2;
+            backgroundLuma = sampleCount == 0
+                ? 0
+                : sampleCount % 2 == 0
+                    ? (lumas[middle - 1] + lumas[middle]) / 2
+                    : lumas[middle];
         }
-        var lumas = samples.Select(sample => sample.Luma).ToArray();
-        var backgroundLuma = lumas.Length == 0 ? 0 : Median(lumas);
+        finally
+        {
+            ArrayPool<double>.Shared.Return(lumas, clearArray: true);
+        }
+
         var darkThreshold = Math.Max(
             MinimumDarkForegroundContrast,
             backgroundLuma * RelativeDarkForegroundContrast);
         var redThreshold = Math.Max(
             MinimumRedForegroundContrast,
             backgroundLuma * RelativeRedForegroundContrast);
-        foreach (var sample in samples)
+        for (var py = Math.Max(0, centerY - integerRadius);
+             py <= Math.Min(imageHeight - 1, centerY + integerRadius);
+             py++)
+        for (var px = Math.Max(0, centerX - integerRadius);
+             px <= Math.Min(imageWidth - 1, centerX + integerRadius);
+             px++)
         {
-            var blue = pixels[sample.Offset];
-            var green = pixels[sample.Offset + 1];
-            var red = pixels[sample.Offset + 2];
-            var darkerThanFace = backgroundLuma - sample.Luma;
-            var position = (sample.X - (centerX - integerRadius), sample.Y - (centerY - integerRadius));
+            if (mask > 0 &&
+                (Math.Abs(px - centerX) <= mask || Math.Abs(py - centerY) <= mask))
+                continue;
+            var dx = (px - centerX) / radius;
+            var dy = (py - centerY) / radius;
+            if (dx * dx + dy * dy > 0.82) continue;
+            var at = (py * imageWidth + px) * 4;
+            var luma = GrayLevel(pixels, at);
+            var blue = pixels[at];
+            var green = pixels[at + 1];
+            var red = pixels[at + 2];
+            var darkerThanFace = backgroundLuma - luma;
+            var position = (px - (centerX - integerRadius), py - (centerY - integerRadius));
             if (IsRedPiecePixel(red, green, blue) && darkerThanFace >= redThreshold)
                 redPixels.Add(position);
             else if (darkerThanFace >= darkThreshold)
@@ -2507,9 +2554,7 @@ internal sealed class BoardVision
 
     internal static bool[]? CreateLearnedSampleTemplate(BitmapSource sample, bool isRed)
     {
-        var image = sample.Format == PixelFormats.Bgra32
-            ? sample
-            : new FormatConvertedBitmap(sample, PixelFormats.Bgra32, null, 0);
+        var image = EnsureBgra32(sample);
         using var pixelBuffer = new RentedPixelBuffer(image);
         var radius = Math.Min(image.PixelWidth, image.PixelHeight) * 0.34;
         var foreground = CollectForegroundPixels(
@@ -2529,6 +2574,11 @@ internal sealed class BoardVision
             normalizedPoints = points;
         return NormalizeGlyphPoints(normalizedPoints);
     }
+
+    private static BitmapSource EnsureBgra32(BitmapSource image) =>
+        image.Format == PixelFormats.Bgra32
+            ? image
+            : new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
 
     private static char PieceGlyph(char piece)
     {
