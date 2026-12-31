@@ -112,112 +112,125 @@ internal static class Program
             return;
         }
 
-        TestPerMonitorDpiMode();
-        TestClientAreaCoordinates();
-        TestEngine();
-        TestBuiltInSearchReportsProgress();
-        TestAdaptiveSearchLimits();
-        TestQuiescenceCheckHorizon();
-        TestPikafishPositionFormat();
-        TestPikafishProtocol();
-        TestPikafishSessionReuse();
-        TestPikafishSessionDisposal();
-        TestWinProbabilityEstimates();
-        TestAnalysisFailureClassification();
-        TestRepetitionAvoidance();
-        TestBuiltInSearchTreatsThirdOccurrenceAsDraw();
-        TestEngineSettingsStore();
-        TestThinkingTimeSettingControls();
-        TestAppDataStorage();
-        TestSingleInstanceGuard();
-        TestUpdateManifestValidation();
-        TestIncrementalManifestValidation();
-        TestIncrementalCheckRejectsWrongBaseVersion();
-        TestIncrementalDownloadOnlyChangedFiles();
-        TestIncrementalHashMismatchCleansStaging();
-        TestUpdateHelperAppliesIncrementalFilesAndPreservesData();
-        TestUpdateHelperRejectsWrongBaseVersion();
-        TestUpdateHelperRollsBackPartialFailure();
-        TestLatestUpdateCheckIsSilent();
-        TestUpdateInstallerUriValidation();
-        TestUpdateInstallerDownloadProgress();
-        TestUpdateInstallerHashMismatchCleansPartialFile();
-        TestUpdateInstallerPauseResumeAndCancel();
-        TestUpdateDownloadProgressPresentation();
-        TestUpdateCannotCloseDuringDownload();
-        TestLicenseLeaseVerifier();
-        TestValidStartupLeaseDoesNotWaitForNetwork();
-        TestPositionRecordStore();
-        TestRecognitionSampleStore();
-        TestPresentationSettings();
-        TestAnalysisFontSizeControls();
-        TestDeviceCodeDialogPresentation();
-        TestDeviceCodeButtonPresentation();
-        TestRecognitionSummary();
-        TestAnalysisStatusPresentation();
-        TestManualCorrectionUndoAndCommit();
-        TestCompleteCorrectionClarifiesUnknownTurn();
-        TestManualCorrectionCyclesWithoutDropdown();
-        TestShortcutPieceCorrectionActions();
-        TestRuleViolationMarkers();
-        TestShortcutEmptySquareInteractions();
-        TestShortcutInteractionPausesMonitoring();
-        TestResumeAfterMinimizeUsesIncrementalFastPolling();
-        TestTerminalStateKeepsNextGameMonitoring();
-        TestMainWindowResourceCleanup();
-        TestBoardScanDiagnosticsAreBounded();
-        TestHintOverlayCanBeHiddenForCapture();
-        TestProvisionalRecommendationDoesNotShowHintOverlay();
-        TestInvalidRecommendationIsReported();
-        TestAnalysisProgressStopsOnUnreliableBoard();
-        TestNewGameOpeningDetection();
-        TestNewGameReset();
-        TestWindowSelectionStartsMonitoringBeforeStatus();
-        TestPausedMonitoringFeedback();
-        TestBottomSideColorInference();
-        TestOpeningLineOrientationConflictReclassification();
-        TestProvisionalBoardOrientation();
-        TestUnreliableOrientationPreservesTrustedBoard();
-        TestTrustedOrientationFallbackDuringResync();
-        TestUniqueChessWindowAutoSelection();
-        TestActualMoveDoesNotFollowHint();
-        TestAmbiguousRecoveryAllowsManualCorrection();
-        TestCaptureAmbiguityAllowsManualCorrection();
-        TestUnexpectedPositionKeepsNewGameMonitoring();
-        TestPendingPollingAcceleration();
-        TestObservationContinuityReset();
-        TestInvalidDataPersistenceHandling();
-        TestTrustedHistorySinglePlyRecovery();
-        TestAmbiguousMoveUsesAutomaticRecovery();
-        TestEmptyObservationKeepsTrustedBoardVisible();
-        TestLongRunTrustedHistory();
-        TestLastCorrectionCaptureReconstruction();
-        TestConfusableRookCaptureHistoryRecovery();
-        TestRegionSelectionPreservesCalibration();
-        TestManualMultiPlySideRecovery();
-        TestLastCorrectionRequiresFreshScan();
-        TestSavedCorrectionOverridesUntrustedBoard();
-        TestLastCorrectionWaitsForComparison();
-        TestTrustedPositionLifecycle();
-        TestLatestTrustedBaselineWinsOverStaleConfirmation();
-        TestCircularRimRemoval();
-        TestDiscCenterAndRadiusEstimation();
-        TestCircularRimComponentRemoval();
-        TestGlyphCoreTrim();
-        TestForegroundNoiseRemoval();
-        TestGlyphNormalization();
-        TestGlyphAliasEquivalence();
-        TestPieceGlyphOcrParsing();
-        TestGlyphOcrPreprocessingPreservesDetail();
-        TestRimRemovalBeforeGlyphNormalization();
-        TestGlyphMaskCompletenessAssessment();
-        TestRimRemovedMatchSelection();
-        TestImpossibleMaskVariantConfidenceGate();
-        TestGlyphAssignmentConfidence();
-        TestJointPieceAssignment();
-        TestMpOpeningSamples();
-        TestVision();
+        RunTests(
+            TestPerMonitorDpiMode,
+            TestClientAreaCoordinates,
+            TestEngine,
+            TestBuiltInSearchReportsProgress,
+            TestAdaptiveSearchLimits,
+            TestQuiescenceCheckHorizon,
+            TestPikafishPositionFormat,
+            TestPikafishProtocol,
+            TestPikafishSessionReuse,
+            TestPikafishSessionDisposal,
+            TestWinProbabilityEstimates,
+            TestAnalysisFailureClassification,
+            TestRepetitionAvoidance,
+            TestBuiltInSearchTreatsThirdOccurrenceAsDraw,
+            TestEngineSettingsStore,
+            TestThinkingTimeSettingControls,
+            TestAppDataStorage,
+            TestSingleInstanceGuard,
+            TestUpdateManifestValidation,
+            TestIncrementalManifestValidation,
+            TestIncrementalCheckRejectsWrongBaseVersion,
+            TestIncrementalDownloadOnlyChangedFiles,
+            TestIncrementalHashMismatchCleansStaging,
+            TestUpdateHelperAppliesIncrementalFilesAndPreservesData,
+            TestUpdateHelperRejectsWrongBaseVersion,
+            TestUpdateHelperRollsBackPartialFailure,
+            TestLatestUpdateCheckIsSilent,
+            TestUpdateInstallerUriValidation,
+            TestUpdateInstallerDownloadProgress,
+            TestUpdateInstallerHashMismatchCleansPartialFile,
+            TestUpdateInstallerPauseResumeAndCancel,
+            TestUpdateDownloadProgressPresentation,
+            TestUpdateCannotCloseDuringDownload,
+            TestLicenseLeaseVerifier,
+            TestValidStartupLeaseDoesNotWaitForNetwork,
+            TestPositionRecordStore,
+            TestRecognitionSampleStore,
+            TestPresentationSettings,
+            TestAnalysisFontSizeControls,
+            TestDeviceCodeDialogPresentation,
+            TestDeviceCodeButtonPresentation,
+            TestRecognitionSummary,
+            TestAnalysisStatusPresentation,
+            TestManualCorrectionUndoAndCommit,
+            TestCompleteCorrectionClarifiesUnknownTurn,
+            TestManualCorrectionCyclesWithoutDropdown,
+            TestShortcutPieceCorrectionActions,
+            TestRuleViolationMarkers,
+            TestShortcutEmptySquareInteractions,
+            TestShortcutInteractionPausesMonitoring,
+            TestResumeAfterMinimizeUsesIncrementalFastPolling,
+            TestTerminalStateKeepsNextGameMonitoring,
+            TestMainWindowResourceCleanup,
+            TestBoardScanDiagnosticsAreBounded,
+            TestHintOverlayCanBeHiddenForCapture,
+            TestProvisionalRecommendationDoesNotShowHintOverlay,
+            TestInvalidRecommendationIsReported,
+            TestAnalysisProgressStopsOnUnreliableBoard,
+            TestNewGameOpeningDetection,
+            TestNewGameReset,
+            TestWindowSelectionStartsMonitoringBeforeStatus,
+            TestPausedMonitoringFeedback,
+            TestBottomSideColorInference,
+            TestOpeningLineOrientationConflictReclassification,
+            TestProvisionalBoardOrientation,
+            TestUnreliableOrientationPreservesTrustedBoard,
+            TestTrustedOrientationFallbackDuringResync,
+            TestUniqueChessWindowAutoSelection,
+            TestActualMoveDoesNotFollowHint,
+            TestAmbiguousRecoveryAllowsManualCorrection,
+            TestCaptureAmbiguityAllowsManualCorrection,
+            TestUnexpectedPositionKeepsNewGameMonitoring,
+            TestPendingPollingAcceleration,
+            TestObservationContinuityReset,
+            TestInvalidDataPersistenceHandling,
+            TestTrustedHistorySinglePlyRecovery,
+            TestAmbiguousMoveUsesAutomaticRecovery,
+            TestEmptyObservationKeepsTrustedBoardVisible,
+            TestLongRunTrustedHistory,
+            TestLastCorrectionCaptureReconstruction,
+            TestConfusableRookCaptureHistoryRecovery,
+            TestRegionSelectionPreservesCalibration,
+            TestManualMultiPlySideRecovery,
+            TestLastCorrectionRequiresFreshScan,
+            TestSavedCorrectionOverridesUntrustedBoard,
+            TestLastCorrectionWaitsForComparison,
+            TestTrustedPositionLifecycle,
+            TestLatestTrustedBaselineWinsOverStaleConfirmation,
+            TestCircularRimRemoval,
+            TestDiscCenterAndRadiusEstimation,
+            TestCircularRimComponentRemoval,
+            TestGlyphCoreTrim,
+            TestForegroundNoiseRemoval,
+            TestGlyphNormalization,
+            TestGlyphAliasEquivalence,
+            TestPieceGlyphOcrParsing,
+            TestGlyphOcrPreprocessingPreservesDetail,
+            TestRimRemovalBeforeGlyphNormalization,
+            TestGlyphMaskCompletenessAssessment,
+            TestRimRemovedMatchSelection,
+            TestImpossibleMaskVariantConfidenceGate,
+            TestGlyphAssignmentConfidence,
+            TestJointPieceAssignment,
+            TestMpOpeningSamples,
+            TestVision);
         Console.WriteLine("Engine and vision smoke tests passed.");
+    }
+
+    private static void RunTests(params Action[] tests)
+    {
+        foreach (var test in tests)
+        {
+            Console.WriteLine($"Running {test.Method.Name}...");
+            Console.Out.Flush();
+            var stopwatch = Stopwatch.StartNew();
+            test();
+            Console.WriteLine($"Passed {test.Method.Name} in {stopwatch.Elapsed.TotalSeconds:F1}s.");
+        }
     }
 
     private static void RunPerformanceBaseline()
@@ -5759,9 +5772,17 @@ internal static class Program
         var lockedOrientation = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: false,
             trustedOrientation: false, allowReinference: false);
-        if (lockedOrientation.BottomSideIsBlack || lockedOrientation.IsReliable)
+        if (lockedOrientation.BottomSideIsBlack || !lockedOrientation.IsReliable)
             throw new InvalidOperationException(
-                "Conflicting frame-level evidence was accepted against a trusted game orientation.");
+                "Reliable king placement agreeing with the trusted orientation did not resolve noisy color evidence.");
+
+        var conflictingKingsAgainstTrustedOrientation = BoardVision.ResolveBottomSideOrientation(
+            colorEvidence: false, kingEvidence: true,
+            trustedOrientation: false, allowReinference: false);
+        if (conflictingKingsAgainstTrustedOrientation.BottomSideIsBlack ||
+            conflictingKingsAgainstTrustedOrientation.IsReliable)
+            throw new InvalidOperationException(
+                "King placement conflicting with a trusted game orientation was accepted without an authorized recheck.");
 
         var trustedOrientationWithoutConflict = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: false, kingEvidence: null,
@@ -5781,9 +5802,9 @@ internal static class Program
         var ambiguousNewOrientation = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: false,
             trustedOrientation: false, allowReinference: true);
-        if (ambiguousNewOrientation.BottomSideIsBlack || ambiguousNewOrientation.IsReliable)
+        if (ambiguousNewOrientation.BottomSideIsBlack || !ambiguousNewOrientation.IsReliable)
             throw new InvalidOperationException(
-                "Conflicting orientation evidence was accepted during a new-opening recheck.");
+                "Reliable king placement did not resolve conflicting color evidence during an authorized opening recheck.");
         var conflictingSingleNewEvidence = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: null,
             trustedOrientation: false, allowReinference: true);

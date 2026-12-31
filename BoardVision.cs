@@ -1853,6 +1853,9 @@ internal sealed class BoardVision
     {
         if (trustedOrientation.HasValue && !allowReinference)
         {
+            if (kingEvidence == trustedOrientation)
+                return (trustedOrientation.Value, true);
+
             var contradictsTrustedOrientation =
                 colorEvidence.HasValue && colorEvidence.Value != trustedOrientation.Value ||
                 kingEvidence.HasValue && kingEvidence.Value != trustedOrientation.Value;
@@ -1862,7 +1865,7 @@ internal sealed class BoardVision
         if (colorEvidence.HasValue && kingEvidence.HasValue)
         {
             if (colorEvidence.Value != kingEvidence.Value)
-                return (trustedOrientation ?? colorEvidence.Value, false);
+                return (kingEvidence.Value, true);
             return (colorEvidence.Value, true);
         }
 
