@@ -6,8 +6,8 @@ internal static class OpeningPositionDetector
     internal const int MaximumExtraOpeningOccupancies = 2;
     internal const int MaximumOpeningRecoveryPlies = 3;
 
-    internal static bool MatchesOpeningOccupancy(bool[] occupiedSquares)
-        => MatchesOccupancy(
+    internal static bool MatchesOpeningOccupancy(bool[] occupiedSquares) =>
+        MatchesOccupancy(
             occupiedSquares,
             MaximumMissingOpeningPieces,
             MaximumExtraOpeningOccupancies);
@@ -85,12 +85,13 @@ internal static class OpeningPositionDetector
         var searchLimit = 20_000;
         var searchNodes = 0;
         var searchLimitReached = false;
+        var exactIdentityCandidateFound = false;
         var visitedDepth = new Dictionary<string, int>();
         var candidates = new Dictionary<string, (char[] Board, int SideToMove, double Score, bool HasVisualScore)>();
 
         void Search(char[] position, int side, int ply)
         {
-            if (searchLimitReached || ply > MaximumOpeningRecoveryPlies)
+            if (searchLimitReached || exactIdentityCandidateFound || ply > MaximumOpeningRecoveryPlies)
                 return;
             if (++searchNodes > searchLimit)
             {
@@ -102,6 +103,12 @@ internal static class OpeningPositionDetector
                 return;
 
             AddCandidate(position, side);
+            if ((uncertainSquares is null || uncertainSquares.Count == 0) &&
+                candidates.Count > 0)
+            {
+                exactIdentityCandidateFound = true;
+                return;
+            }
             if (ply == MaximumOpeningRecoveryPlies)
                 return;
 

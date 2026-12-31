@@ -159,7 +159,7 @@ internal static class Program
         TestMainWindowResourceCleanup();
         TestBoardScanDiagnosticsAreBounded();
         TestHintOverlayCanBeHiddenForCapture();
-        TestProvisionalRecommendationDisplaysStaticHint();
+        TestProvisionalRecommendationDoesNotShowHintOverlay();
         TestInvalidRecommendationIsReported();
         TestAnalysisProgressStopsOnUnreliableBoard();
         TestNewGameOpeningDetection();
@@ -1655,10 +1655,12 @@ internal static class Program
             throw new InvalidOperationException(
                 "The opening detector tolerated too many spurious occupancy detections.");
         var afterOpeningMove = ApplyMove(board, XiangqiEngine.LegalMoves(board, 1)[0]);
-        if (OpeningPositionDetector.MatchesOpeningOccupancy(
-                afterOpeningMove.Select(piece => piece != '\0').ToArray()))
+        var afterOpeningMoveOccupancy =
+            afterOpeningMove.Select(piece => piece != '\0').ToArray();
+        if (OpeningPositionDetector.MatchesOpeningOccupancy(afterOpeningMoveOccupancy) ||
+            !OpeningPositionDetector.IsPotentialOpeningLineOccupancy(afterOpeningMoveOccupancy))
             throw new InvalidOperationException(
-                "A legal first move was mistaken for a noisy standard opening.");
+                "A legal first move was not recognized as a possible opening-line occupancy.");
         var manyUncertainSquares = new HashSet<int> { 0, 1, 2, 3, 4, 5 };
         var manyUncertainObservation = (char[])board.Clone();
         manyUncertainObservation[0] = 'h';
@@ -4468,7 +4470,7 @@ internal static class Program
             .SetValue(window, confirmed);
         windowType.GetMethod("ShowPendingPosition",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-            .Invoke(window, null);
+            .Invoke(window, new object[] { false });
         if (!((char[])windowType.GetField("renderedBoard",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .GetValue(window)!).SequenceEqual(confirmed))
@@ -4497,7 +4499,7 @@ internal static class Program
                     "A changing board candidate was displayed before three consecutive matching frames.");
             windowType.GetMethod("ShowPendingPosition",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(window, null);
+                .Invoke(window, new object[] { false });
         }
 
         if (!(bool)positionStable.Invoke(window, new object[] { firstCandidate, 3 })!)
@@ -5566,7 +5568,7 @@ internal static class Program
         }
     }
 
-    private static void TestProvisionalRecommendationDisplaysStaticHint()
+    private static void TestProvisionalRecommendationDoesNotShowHintOverlay()
     {
         var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-provisional-{Guid.NewGuid():N}");
         var window = new MainWindow(
@@ -5596,20 +5598,32 @@ internal static class Program
 
             var overlay = typeof(MainWindow).GetField("hintOverlay", flags)!.GetValue(window)!;
             if (typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not null ||
-                !(bool)overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)! ||
+                (bool)overlay.GetType().GetProperty("IsShowingMove")!.GetValue(overlay)! ||
                 !window.MoveText.Text.Contains("分析中", StringComparison.Ordinal))
                 throw new InvalidOperationException(
-                    $"A provisional search candidate was not displayed distinctly on the board: " +
+                    $"A provisional search candidate should update text without drawing a board hint: " +
                     $"hint={typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window)}, " +
-                    $"overlay={overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)}, " +
+                    $"overlay={overlay.GetType().GetProperty("IsShowingMove")!.GetValue(overlay)}, " +
                     $"text={window.MoveText.Text}");
 
             var grid = (Rect)typeof(MainWindow).GetField("screenGridArea", flags)!.GetValue(window)!;
             overlay.GetType().GetMethod("ShowMove")!.Invoke(
-                overlay, new object[] { grid, move, false, 1d, false });
-            if ((bool)overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)!)
+                overlay, new object[] { grid, move, false, 1d });
+            if (!(bool)overlay.GetType().GetProperty("IsShowingMove")!.GetValue(overlay)!)
                 throw new InvalidOperationException(
-                    "The final recommendation did not replace the provisional board hint.");
+                    "The final recommendation did not show its green board hint.");
+            var canvas = (System.Windows.Controls.Canvas)overlay.GetType()
+                .GetField("canvas", flags)!.GetValue(overlay)!;
+            var hintBrushes = canvas.Children
+                .OfType<System.Windows.Shapes.Shape>()
+                .SelectMany(shape => new[] { shape.Fill, shape.Stroke })
+                .OfType<System.Windows.Media.SolidColorBrush>()
+                .ToArray();
+            if (!hintBrushes.Any(brush => brush.Color == System.Windows.Media.Colors.LimeGreen) ||
+                hintBrushes.Any(brush =>
+                    brush.Color == System.Windows.Media.Color.FromRgb(255, 190, 70)))
+                throw new InvalidOperationException(
+                    "The final recommendation animation was not green-only.");
         }
 
         finally
@@ -5990,6 +6004,32 @@ internal static class Program
                         $"A legal opening position at ply {expectedPly} was not flagged for bounded restart validation.");
             }
 
+            var cannonOpeningLine = (char[])opening.Clone();
+            var redCannonSquare = Array.FindIndex(cannonOpeningLine, piece => piece == 'C');
+            var redCannonMove = XiangqiEngine.LegalMoves(cannonOpeningLine, 1)
+                .First(move => move.From == redCannonSquare && cannonOpeningLine[move.To] == '\0');
+            cannonOpeningLine = ApplyMove(cannonOpeningLine, redCannonMove);
+            var blackCannonSquare = Array.FindIndex(cannonOpeningLine, piece => piece == 'c');
+            var blackCannonMove = XiangqiEngine.LegalMoves(cannonOpeningLine, -1)
+                .First(move => move.From == blackCannonSquare && cannonOpeningLine[move.To] == '\0');
+            cannonOpeningLine = ApplyMove(cannonOpeningLine, blackCannonMove);
+            cannonOpeningLine = ApplyMove(
+                cannonOpeningLine, XiangqiEngine.LegalMoves(cannonOpeningLine, 1)[0]);
+            var cannonOpeningOccupancy =
+                cannonOpeningLine.Select(piece => piece != '\0').ToArray();
+            if (!OpeningPositionDetector.IsPotentialOpeningLineOccupancy(cannonOpeningOccupancy) ||
+                !OpeningPositionDetector.TryResolveOpeningPosition(
+                    cannonOpeningLine,
+                    cannonOpeningOccupancy,
+                    new HashSet<int>(),
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out var resolvedCannonOpeningLine,
+                    out var cannonOpeningSide) ||
+                !resolvedCannonOpeningLine.SequenceEqual(cannonOpeningLine) ||
+                cannonOpeningSide != -1)
+                throw new InvalidOperationException(
+                    "A three-ply opening with both cannons moved was not fully restored from its legal line.");
+
             var onePlyOpening = ApplyMove(opening, XiangqiEngine.LegalMoves(opening, 1)[0]);
             var twoPlyOpening = ApplyMove(
                 onePlyOpening, XiangqiEngine.LegalMoves(onePlyOpening, -1)[0]);
@@ -6103,6 +6143,17 @@ internal static class Program
             if (!(bool)detector.Invoke(window, new object[] { opening, occupancy })!)
                 throw new InvalidOperationException(
                     "A terminal old game did not trigger opening detection for the next game.");
+            var possibleOpeningDetector = typeof(MainWindow).GetMethod(
+                "IsPossibleNewGameOpening", flags)!;
+            if (!(bool)possibleOpeningDetector.Invoke(
+                    window,
+                    new object[]
+                    {
+                        opening,
+                        cannonOpeningLine.Select(piece => piece != '\0').ToArray()
+                    })!)
+                throw new InvalidOperationException(
+                    "A legal early opening with moved cannons was not recognized as a possible new game.");
 
             typeof(MainWindow).GetField("bottomIsBlack", flags)!.SetValue(window, true);
             var methodFlags = System.Reflection.BindingFlags.Static |
@@ -6113,6 +6164,14 @@ internal static class Program
                 (bool)pieceBelongsToSide.Invoke(window, new object[] { 'k', 1 })!)
                 throw new InvalidOperationException(
                     "Normalized bottom-side piece colors were not kept distinct from the top side.");
+
+            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(
+                window, new object[] { true });
+            if (window.MoveText.Text != "新局候选 · 等待稳定" ||
+                window.PieceCountText.Text != "正在确认三着内的新局局面…" ||
+                window.CalibrationStatusText.Text != "新局候选")
+                throw new InvalidOperationException(
+                    "A pending opening-line recovery did not display consistent new-game state.");
         }
         finally
         {
@@ -6494,11 +6553,13 @@ internal static class Program
         {
             var timer = typeof(MainWindow).GetField("timer", flags)!.GetValue(window)!;
             var interval = timer.GetType().GetProperty("Interval")!;
-            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(window, null);
+            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(
+                window, new object[] { false });
             if ((TimeSpan)interval.GetValue(timer)! != TimeSpan.FromMilliseconds(100))
                 throw new InvalidOperationException("A changing board did not trigger accelerated polling.");
             window.MoveText.Text = "等待对方行棋";
-            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(window, null);
+            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(
+                window, new object[] { false });
             if (window.MoveText.Text != "局面变化 · 等待稳定")
                 throw new InvalidOperationException(
                     "The opponent-waiting label remained visible while a changed board was being confirmed.");
@@ -6563,7 +6624,8 @@ internal static class Program
             typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(
                 window, ApplyMove(board, recommendation));
             typeof(MainWindow).GetField("pendingCount", flags)!.SetValue(window, 1);
-            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(window, null);
+            typeof(MainWindow).GetMethod("ShowPendingPosition", flags)!.Invoke(
+                window, new object[] { false });
             if (typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not null ||
                 window.MoveText.Text != "局面变化 · 等待稳定")
                 throw new InvalidOperationException(

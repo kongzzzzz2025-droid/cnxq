@@ -443,6 +443,8 @@ internal sealed class BoardVision
             ? FindIncrementalSquares(trustedBaseline!, occupiedByDisc)
             : null;
         var standardOpeningLayout = OpeningPositionDetector.MatchesOpeningOccupancy(occupiedByDisc);
+        var openingLikeLayout = standardOpeningLayout ||
+                                OpeningPositionDetector.IsPotentialOpeningLineOccupancy(occupiedByDisc);
         var exactOpeningLayout = OpeningPositionDetector.MatchesExactOpeningOccupancy(occupiedByDisc);
         var bottomRedPieces = 0;
         var bottomBlackPieces = 0;
@@ -555,7 +557,7 @@ internal sealed class BoardVision
             var expandForCompleteness = ShouldExpandGlyphForCompleteness(
                 expansionEvidence.PixelCount, expansionEvidence.SectorCount, minPitch);
             // A near-opening occupancy lets the opening priors survive a few missed discs.
-            var glyphThreshold = usePieceCountConstraints && standardOpeningLayout
+            var glyphThreshold = usePieceCountConstraints && openingLikeLayout
                 ? OpeningGlyphMatchThreshold
                 : StandardGlyphMatchThreshold;
             var glyphCenter = Math.Max(5, (int)Math.Ceiling(glyphRadius));
@@ -718,7 +720,7 @@ internal sealed class BoardVision
             var visualBestCandidate = glyphScores
                 .OrderBy(candidate => candidate.Value)
                 .FirstOrDefault();
-            var shouldTryOcr = useOcr && !standardOpeningLayout && glyphRecognizer is not null &&
+            var shouldTryOcr = useOcr && !openingLikeLayout && glyphRecognizer is not null &&
                 (glyph == '\0' || qualityIssues.Count > 0 ||
                  glyphScores.Count > 1 &&
                  glyphScores.OrderBy(candidate => candidate.Value).Take(2)
@@ -815,7 +817,7 @@ internal sealed class BoardVision
             bottomSideIsBlackOverride,
             ShouldAllowOrientationReinference(
                 bottomSideIsBlackOverride.HasValue, allowOrientationInference,
-                exactOpeningLayout, partialOpeningLayout: standardOpeningLayout));
+                exactOpeningLayout, partialOpeningLayout: openingLikeLayout));
         bottomSideIsBlack = orientation.BottomSideIsBlack;
         sideOrientationIsReliable = orientation.IsReliable;
         var canConfirmExactOpeningFromLayout =

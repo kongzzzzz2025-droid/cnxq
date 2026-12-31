@@ -525,7 +525,6 @@ internal sealed class HintOverlay : Window
     private Rect? displayedGridArea;
     private bool displayedRotate;
     private double displayedDpiScale;
-    private bool displayedProvisional;
 
     public HintOverlay()
     {
@@ -552,12 +551,10 @@ internal sealed class HintOverlay : Window
         Rect gridArea,
         ChessMove move,
         bool rotate,
-        double dpiScale,
-        bool provisional = false)
+        double dpiScale)
     {
         if (IsVisible && displayedMove == move && displayedGridArea == gridArea &&
-            displayedRotate == rotate && displayedDpiScale == dpiScale &&
-            displayedProvisional == provisional)
+            displayedRotate == rotate && displayedDpiScale == dpiScale)
             return;
 
         var width = gridArea.Width / dpiScale;
@@ -571,16 +568,13 @@ internal sealed class HintOverlay : Window
         canvas.Children.Clear();
         var from = ScreenPoint(move.From, width, height, rotate);
         var to = ScreenPoint(move.To, width, height, rotate);
-        var lineColor = provisional
-            ? Color.FromArgb(175, 255, 190, 70)
-            : Color.FromArgb(190, 80, 220, 120);
         var line = new Line
         {
             X1 = from.X, Y1 = from.Y, X2 = to.X, Y2 = to.Y,
-            Stroke = new SolidColorBrush(lineColor), StrokeThickness = provisional ? 5 : 7,
+            Stroke = new SolidColorBrush(Color.FromArgb(190, 80, 220, 120)),
             StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-            Opacity = 1,
-            StrokeDashArray = provisional ? new DoubleCollection { 2, 2 } : null
+            StrokeThickness = 7,
+            Opacity = 1
         };
         canvas.Children.Add(line);
         var dx = to.X - from.X;
@@ -598,16 +592,14 @@ internal sealed class HintOverlay : Window
                 new WpfPoint(basePoint.X + wing.X, basePoint.Y + wing.Y),
                 new WpfPoint(basePoint.X - wing.X, basePoint.Y - wing.Y)
             },
-            Fill = provisional ? Brushes.Gold : Brushes.LimeGreen,
+            Fill = Brushes.LimeGreen,
             Opacity = 1
         };
         canvas.Children.Add(arrow);
         foreach (var (point, color) in new[]
                  {
-                     (from, Color.FromRgb(255, 190, 70)),
-                     (to, provisional
-                         ? Color.FromRgb(255, 190, 70)
-                         : Color.FromRgb(85, 255, 130))
+                     (from, Color.FromRgb(62, 190, 103)),
+                     (to, Color.FromRgb(85, 255, 130))
                  })
         {
             var marker = new Ellipse
@@ -621,39 +613,30 @@ internal sealed class HintOverlay : Window
             canvas.Children.Add(marker);
         }
         const double markerRadius = 9;
-        var markerBrush = new SolidColorBrush(Color.FromRgb(255, 190, 70));
-        if (!provisional)
+        var movingMarker = new Ellipse
         {
-            var movingMarker = new Ellipse
-            {
-                Width = markerRadius * 2,
-                Height = markerRadius * 2,
-                Fill = markerBrush,
-                Stroke = Brushes.White,
-                StrokeThickness = 2,
-                IsHitTestVisible = false
-            };
-            Canvas.SetLeft(movingMarker, from.X - markerRadius);
-            Canvas.SetTop(movingMarker, from.Y - markerRadius);
-            var movementDuration = TimeSpan.FromMilliseconds(900);
-            var movement = new DoubleAnimation(
-                from.X - markerRadius, to.X - markerRadius, movementDuration)
-            {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
-            movingMarker.BeginAnimation(Canvas.LeftProperty, movement);
-            movingMarker.BeginAnimation(Canvas.TopProperty, new DoubleAnimation(
-                from.Y - markerRadius, to.Y - markerRadius, movementDuration)
-            {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            });
-            markerBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(
-                Color.FromRgb(255, 190, 70), Color.FromRgb(85, 255, 130), movementDuration)
-            {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            });
-            canvas.Children.Add(movingMarker);
-        }
+            Width = markerRadius * 2,
+            Height = markerRadius * 2,
+            Fill = Brushes.LimeGreen,
+            Stroke = Brushes.White,
+            StrokeThickness = 2,
+            IsHitTestVisible = false
+        };
+        Canvas.SetLeft(movingMarker, from.X - markerRadius);
+        Canvas.SetTop(movingMarker, from.Y - markerRadius);
+        var movementDuration = TimeSpan.FromMilliseconds(900);
+        var movement = new DoubleAnimation(
+            from.X - markerRadius, to.X - markerRadius, movementDuration)
+        {
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+        };
+        movingMarker.BeginAnimation(Canvas.LeftProperty, movement);
+        movingMarker.BeginAnimation(Canvas.TopProperty, new DoubleAnimation(
+            from.Y - markerRadius, to.Y - markerRadius, movementDuration)
+        {
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+        });
+        canvas.Children.Add(movingMarker);
         if (!IsVisible)
         {
             Opacity = 0;
@@ -670,11 +653,9 @@ internal sealed class HintOverlay : Window
         displayedGridArea = gridArea;
         displayedRotate = rotate;
         displayedDpiScale = dpiScale;
-        displayedProvisional = provisional;
     }
 
     public bool IsShowingMove => IsVisible && canvas.Children.Count > 0;
-    public bool IsShowingProvisionalMove => IsShowingMove && displayedProvisional;
 
     public bool HideForCapture()
     {
@@ -696,7 +677,6 @@ internal sealed class HintOverlay : Window
         canvas.Children.Clear();
         displayedMove = null;
         displayedGridArea = null;
-        displayedProvisional = false;
         Hide();
     }
 
