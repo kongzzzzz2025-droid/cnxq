@@ -38,6 +38,7 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--board-orientation-tests")
         {
             TestOpeningLineOrientationConflictReclassification();
+            TestUnreliableOrientationPreservesTrustedBoard();
             AssertAnisotropicGridGeometry();
             Console.WriteLine("Board orientation and opening recovery tests passed.");
             return;
@@ -5834,15 +5835,12 @@ internal static class Program
                 startingPosition, openingLine, expectedFirstSide: -1) ||
             !MainWindow.ShouldReclassifyPotentialOpeningLine(
                 isPotentialOpeningLine: true,
-                sideOrientationIsReliable: false,
-                followsTrustedEarlyGameLine: true) ||
+                followsTrustedEarlyGameLine: false) ||
             MainWindow.ShouldReclassifyPotentialOpeningLine(
                 isPotentialOpeningLine: true,
-                sideOrientationIsReliable: true,
                 followsTrustedEarlyGameLine: true) ||
             MainWindow.ShouldReclassifyPotentialOpeningLine(
                 isPotentialOpeningLine: false,
-                sideOrientationIsReliable: false,
                 followsTrustedEarlyGameLine: false) ||
             MainWindow.CanReuseOpeningCandidateIdentity(
                 sideOrientationIsReliable: false,
@@ -5927,9 +5925,10 @@ internal static class Program
 
             showUncertainBoard.Invoke(window, new object?[] { trustedBoard, occupied });
             if (!window.PieceCountText.Text.Contains("占位与校正一致", StringComparison.Ordinal) ||
-                !status.Text.Contains("颜色方向证据不足", StringComparison.Ordinal) ||
+                !status.Text.Contains("识别正确", StringComparison.Ordinal) ||
+                !status.Text.Contains("颜色方向证据暂弱", StringComparison.Ordinal) ||
                 !status.Text.Contains("0 处变化", StringComparison.Ordinal) ||
-                !status.Text.Contains("沿用最近校正", StringComparison.Ordinal) ||
+                !status.Text.Contains("继续沿用可信局面", StringComparison.Ordinal) ||
                 typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not ChessMove retainedHint ||
                 retainedHint != hint ||
                 typeof(MainWindow).GetField("latestObservedBoard", flags)!.GetValue(window) is not null ||

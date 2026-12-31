@@ -1564,7 +1564,6 @@ public partial class MainWindow : Window
                  !result.SideOrientationIsReliable);
             var followsTrustedEarlyGameLine = baselineSnapshot is { } trustedBaseline &&
                 isPotentialOpeningLine &&
-                result.SideOrientationIsReliable &&
                 OpeningPositionDetector.IsLegalContinuation(
                     trustedBaseline, result.Board, baselineSideToMove);
             if (!isPotentialOpeningLine || followsTrustedEarlyGameLine)
@@ -1579,7 +1578,6 @@ public partial class MainWindow : Window
             var openingCandidateIdentityVerified = baselineSnapshot is null;
             if (ShouldReclassifyPotentialOpeningLine(
                     isPotentialOpeningLine,
-                    result.SideOrientationIsReliable,
                     followsTrustedEarlyGameLine))
             {
                 openingCandidateSignature = CreateOpeningCandidateSignature(result);
@@ -2971,10 +2969,9 @@ public partial class MainWindow : Window
 
     internal static bool ShouldReclassifyPotentialOpeningLine(
         bool isPotentialOpeningLine,
-        bool sideOrientationIsReliable,
         bool followsTrustedEarlyGameLine) =>
         isPotentialOpeningLine &&
-        (!sideOrientationIsReliable || !followsTrustedEarlyGameLine);
+        !followsTrustedEarlyGameLine;
 
     internal static bool CanReuseOpeningCandidateIdentity(
         bool sideOrientationIsReliable,
@@ -3041,7 +3038,7 @@ public partial class MainWindow : Window
             PieceCountText.Text =
                 $"{trustedBoard.Count(piece => piece != '\0')} 枚棋子 · 占位与校正一致";
             SetStatus(
-                "颜色方向证据不足；占位未变（0 处变化），沿用最近校正与推荐。",
+                "棋盘与已确认校正完全一致，识别正确；颜色方向证据暂弱，但占位未变（0 处变化），继续沿用可信局面与推荐。",
                 true);
             return;
         }
