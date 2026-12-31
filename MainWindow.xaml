@@ -376,7 +376,7 @@
                          FontSize="15" LineHeight="21" Margin="0,5,0,5"
                          ClipToBounds="True" ToolTipService.ShowDuration="30000"/>
               <TextBlock x:Name="RecognitionSummaryText" Grid.Row="2"
-                         Text="识别时间：无有效画面 · 待确认格：0 · 推断格：0"
+                         Text="识别模式：无有效识别 · 待确认 0 格 · 推断 0 格"
                          TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
                          FontSize="9" Foreground="{StaticResource Muted}"
                          AutomationProperties.LiveSetting="Polite"/>

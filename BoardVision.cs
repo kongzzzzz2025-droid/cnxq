@@ -302,7 +302,6 @@ internal sealed class BoardVision
         char[]? trustedBaseline = null,
         bool? bottomSideIsBlackOverride = null,
         bool allowOrientationInference = false,
-        bool verifyAllOccupiedPieces = false,
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, bool[], bool[], bool[]>? glyphMaskCandidatesObserver = null,
         PieceClassificationStrategy classificationStrategy =
@@ -334,6 +333,7 @@ internal sealed class BoardVision
         var unresolvedSquares = new HashSet<int>();
         var classificationUncertaintyReasons = new Dictionary<int, HashSet<string>>();
         var maskQualityIssues = new Dictionary<int, string>();
+        var maskQualityVariantCandidates = new Dictionary<int, char>();
         void MarkUncertain(int square, string reason)
         {
             unresolvedSquares.Add(square);
@@ -436,15 +436,12 @@ internal sealed class BoardVision
                 HasForeground(centerEvidenceBySquare[square], minRedPixels, minBlackPixels);
         }
         occupiedSquares = occupiedByDisc;
+        pieces = occupiedByDisc.Count(occupied => occupied);
         var incremental = trustedBaseline is { Length: 90 } &&
                           XiangqiEngine.IsValidPosition(trustedBaseline);
         var squaresToClassify = incremental
             ? FindIncrementalSquares(trustedBaseline!, occupiedByDisc)
             : null;
-        if (incremental && verifyAllOccupiedPieces)
-            for (var square = 0; square < occupiedByDisc.Length; square++)
-                if (occupiedByDisc[square])
-                    squaresToClassify!.Add(square);
         var standardOpeningLayout = OpeningPositionDetector.MatchesOpeningOccupancy(occupiedByDisc);
         var exactOpeningLayout = OpeningPositionDetector.MatchesExactOpeningOccupancy(occupiedByDisc);
         var bottomRedPieces = 0;
@@ -472,8 +469,6 @@ internal sealed class BoardVision
         var colorInferredBottomIsBlack = InferBottomSideIsBlackFromColorEvidence(
             topRedPieces, topBlackPieces, bottomRedPieces, bottomBlackPieces);
         bottomSideIsBlack = bottomSideIsBlackOverride ?? colorInferredBottomIsBlack ?? false;
-        if (incremental)
-            pieces = occupiedByDisc.Count(occupied => occupied);
 
         for (var row = 0; row < 10; row++)
         for (var col = 0; col < 9; col++)
@@ -697,13 +692,14 @@ internal sealed class BoardVision
                     $"圆边残留 {selectedQuality.RimResidualPixels}px/{selectedQuality.RimResidualSectors} 扇区");
             if (selectedQuality.ForegroundPixels < MinimumGlyphForegroundPoints)
                 qualityIssues.Add($"有效字形像素不足 {selectedQuality.ForegroundPixels}px");
-            if (cleanedGlyph != '\0' &&
+            var hasGlyphVariantDisagreement = cleanedGlyph != '\0' &&
                 ((glyph != '\0' &&
                   !GlyphsRepresentSamePiece(cleanedGlyph, glyph, isRed)) ||
                  (originalGlyph != '\0' &&
                   !GlyphsRepresentSamePiece(cleanedGlyph, originalGlyph, isRed)) ||
                  (rimRemovedGlyph != '\0' &&
-                  !GlyphsRepresentSamePiece(cleanedGlyph, rimRemovedGlyph, isRed))))
+                  !GlyphsRepresentSamePiece(cleanedGlyph, rimRemovedGlyph, isRed)));
+            if (hasGlyphVariantDisagreement)
                 qualityIssues.Add($"圆边清理后候选变为 {cleanedGlyph}，字形归属不稳定");
             var qualityDetail = qualityIssues.Count == 0
                 ? expandForCompleteness && selectedVariant == "expanded"
@@ -782,6 +778,10 @@ internal sealed class BoardVision
                 MarkUncertain(square, "候选字形无法映射为棋子");
                 continue;
             }
+            if (qualityIssues.Count == 1 &&
+                hasGlyphVariantDisagreement &&
+                sideMap.TryGetValue(cleanedGlyph, out var variantPiece))
+                maskQualityVariantCandidates[square] = variantPiece;
             physicalPieces[square] = piece;
             var scores = new Dictionary<char, double>();
             foreach (var (candidateGlyph, distance) in glyphScores)
@@ -795,8 +795,6 @@ internal sealed class BoardVision
             kingCandidateSides[square] = char.IsUpper(piece) ? 'K' : 'k';
             if (wasInferred)
                 MarkUncertain(square, "未达到直接匹配阈值，采用了最佳候选");
-            if (!incremental)
-                pieces++;
         }
 
         var redKingSquare = Enumerable.Range(0, 90)
@@ -816,7 +814,8 @@ internal sealed class BoardVision
             colorInferredBottomIsBlack, kingInferredBottomIsBlack,
             bottomSideIsBlackOverride,
             ShouldAllowOrientationReinference(
-                bottomSideIsBlackOverride.HasValue, allowOrientationInference, exactOpeningLayout));
+                bottomSideIsBlackOverride.HasValue, allowOrientationInference,
+                exactOpeningLayout, partialOpeningLayout: standardOpeningLayout));
         bottomSideIsBlack = orientation.BottomSideIsBlack;
         sideOrientationIsReliable = orientation.IsReliable;
         var canConfirmExactOpeningFromLayout =
@@ -975,8 +974,22 @@ internal sealed class BoardVision
         }
 
         if (!canConfirmExactOpeningFromLayout)
+        {
             foreach (var square in maskQualityIssues.Keys)
-                unresolvedSquares.Add(square);
+            {
+                var canDismissVariantDisagreement =
+                    maskQualityVariantCandidates.TryGetValue(square, out var physicalVariantPiece) &&
+                    visualPieceScores.TryGetValue(square, out var scores) &&
+                    CanDismissImpossibleMaskVariant(
+                        square,
+                        board[square],
+                        bottomSideIsBlack ? SwapSide(physicalVariantPiece) : physicalVariantPiece,
+                        sideOrientationIsReliable,
+                        scores);
+                if (!canDismissVariantDisagreement)
+                    unresolvedSquares.Add(square);
+            }
+        }
         uncertainSquares = unresolvedSquares.OrderBy(square => square).ToArray();
         uncertainPieces = uncertainSquares.Length;
         classificationScores = visualPieceScores;
@@ -1839,24 +1852,43 @@ internal sealed class BoardVision
         bool allowReinference)
     {
         if (trustedOrientation.HasValue && !allowReinference)
+        {
+            var contradictsTrustedOrientation =
+                colorEvidence.HasValue && colorEvidence.Value != trustedOrientation.Value ||
+                kingEvidence.HasValue && kingEvidence.Value != trustedOrientation.Value;
+            return (trustedOrientation.Value, !contradictsTrustedOrientation);
+        }
+
+        if (colorEvidence.HasValue && kingEvidence.HasValue)
+        {
+            if (colorEvidence.Value != kingEvidence.Value)
+                return (trustedOrientation ?? colorEvidence.Value, false);
+            return (colorEvidence.Value, true);
+        }
+
+        if (trustedOrientation.HasValue)
+        {
+            var availableEvidence = colorEvidence ?? kingEvidence;
+            if (availableEvidence.HasValue &&
+                availableEvidence.Value != trustedOrientation.Value)
+                return (trustedOrientation.Value, false);
             return (trustedOrientation.Value, true);
+        }
 
-        if (colorEvidence.HasValue && kingEvidence.HasValue &&
-            colorEvidence.Value != kingEvidence.Value)
-            return (trustedOrientation ?? colorEvidence.Value, false);
+        var singleStrongEvidence = colorEvidence ?? kingEvidence;
+        if (singleStrongEvidence.HasValue)
+            return (singleStrongEvidence.Value, true);
 
-        var inferredOrientation = colorEvidence ?? kingEvidence;
-        if (inferredOrientation.HasValue)
-            return (inferredOrientation.Value, true);
-
-        return (trustedOrientation ?? false, false);
+        return (false, false);
     }
 
     internal static bool ShouldAllowOrientationReinference(
         bool hasTrustedOrientation,
         bool allowOrientationInference,
-        bool exactOpeningLayout) =>
-        allowOrientationInference && (!hasTrustedOrientation || exactOpeningLayout);
+        bool exactOpeningLayout,
+        bool partialOpeningLayout = false) =>
+        allowOrientationInference &&
+        (!hasTrustedOrientation || exactOpeningLayout || partialOpeningLayout);
 
     private static bool TryClassifyPieceColor(ForegroundPixels foreground, out bool isRed)
     {
@@ -1970,7 +2002,19 @@ internal sealed class BoardVision
         var blackAssignments = FindPieceTypeAssignmentsForSide(board, pieceScores, isBottomSide: false);
         if (redAssignments.Count == 0 || blackAssignments.Count == 0)
         {
-            AssignBestVisualPieceTypes(board, pieceScores);
+            if (redAssignments.Count == 0 && blackAssignments.Count == 0)
+            {
+                AssignBestVisualPieceTypes(board, pieceScores);
+                return [];
+            }
+
+            var availableAssignments = redAssignments.Count > 0
+                ? redAssignments
+                : blackAssignments;
+            var bestAvailableAssignment = availableAssignments.MinBy(assignment => assignment.Cost)
+                ?? throw new InvalidOperationException("The available side assignment list is unexpectedly empty.");
+            foreach (var (square, piece) in bestAvailableAssignment.Pieces)
+                board[square] = piece;
             return [];
         }
 
@@ -2216,6 +2260,29 @@ internal sealed class BoardVision
 
         var bestCandidate = validCandidates.MinBy(candidate => candidate.Value);
         return char.ToUpperInvariant(bestCandidate.Key) != assignedType;
+    }
+
+    internal static bool CanDismissImpossibleMaskVariant(
+        int square,
+        char assignedPiece,
+        char variantPiece,
+        bool sideOrientationIsReliable,
+        IReadOnlyDictionary<char, double> scores)
+    {
+        if (!sideOrientationIsReliable ||
+            XiangqiPieceRules.IsValidSquare(variantPiece, square) ||
+            !scores.TryGetValue(assignedPiece, out var assignedScore) ||
+            assignedScore > StandardGlyphMatchThreshold ||
+            WasGlyphAssignmentOverridden(assignedPiece, square, scores))
+            return false;
+
+        var bestCompetingScore = scores
+            .Where(candidate => candidate.Key != assignedPiece &&
+                                XiangqiPieceRules.IsValidSquare(candidate.Key, square))
+            .Select(candidate => candidate.Value)
+            .DefaultIfEmpty(double.MaxValue)
+            .Min();
+        return bestCompetingScore - assignedScore >= 0.08;
     }
 
     private static bool IsPlausiblePieceTypeAt(char type, int square, bool isBottomSide)

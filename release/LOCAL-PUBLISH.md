@@ -20,7 +20,7 @@ GitHub Actions is kept as a manually triggered, read-only package validation wor
    .\release\Build-Release.ps1 -Version 1.0.58 -ReleaseNotes "Release notes" -BuildInstaller
    ```
 
-   The full installer does not contain a .NET runtime installer. After copying the assistant files, it checks for the .NET 8 Windows Desktop Runtime. If missing, it offers to open Microsoft's download page so the user can install the runtime manually; if present, the assistant can launch normally.
+   The full installer does not contain a .NET runtime installer. After copying the assistant files, it checks for the .NET 10 Windows Desktop Runtime. If missing, it offers to open Microsoft's download page so the user can install the runtime manually; if present, the assistant can launch normally.
 
    The updater helper is installed with the full package but intentionally omitted from deltas because it is executing while applying an update; helper changes require another full installer.
 
@@ -34,8 +34,8 @@ GitHub Actions is kept as a manually triggered, read-only package validation wor
 
    For the first GitHub Release, when no published baseline exists yet, the publisher uses `release-manifest.previous.json` as its local delta baseline. Later releases require that local manifest to match the latest published version.
 
-Existing self-contained installations must run a full installer once to switch to the shared runtime. Full installers from 1.0.57 onward do not bundle the runtime; users without .NET 8 Windows Desktop Runtime install it themselves from Microsoft's official page after the assistant files are installed. Later delta releases omit `-BuildInstaller` and `-PublishInstaller`; the client downloads only files explicitly listed in the delta, plus applies its explicit `deletedFiles` list. A delta whose `baseVersion` does not match the installed version is rejected rather than scanning the installation or guessing.
+Existing self-contained installations must run a full installer once to switch to the shared runtime. Full installers do not bundle the runtime; users without .NET 10 Windows Desktop Runtime install it themselves from Microsoft's official page after the assistant files are installed. Later delta releases omit `-BuildInstaller` and `-PublishInstaller`; the client downloads only files explicitly listed in the delta, plus applies its explicit `deletedFiles` list. A delta whose `baseVersion` does not match the installed version is rejected rather than scanning the installation or guessing.
 
 Building a full installer requires Inno Setup 6/7. The GitHub Actions workflow is validation-only and no longer downloads or bundles the .NET runtime installer.
 
-Security lifecycle note: .NET 8 reached end of support on 2026-11-10. This release follows the requested .NET 8 design; plan a migration to a supported runtime.
+The application targets .NET 10 LTS. Keep the shared Windows Desktop Runtime requirement aligned with the target framework when preparing future releases.

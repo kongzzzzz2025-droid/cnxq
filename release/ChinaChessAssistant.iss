@@ -1,9 +1,9 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.57"
+  #define AppVersion "1.0.63"
 #endif
 
 #ifndef PublishDir
-  #define PublishDir "..\bin\Release\net8.0-windows\win-x64\publish"
+  #define PublishDir "..\bin\Release\net10.0-windows\win-x64\publish"
 #endif
 
 #ifndef ArtifactDir
@@ -63,7 +63,7 @@ const
 var
   ForcedUpdate: Boolean;
 
-function IsDotNet8DesktopRuntimeInstalled(): Boolean;
+function IsDotNet10DesktopRuntimeInstalled(): Boolean;
 var
   DotNetRoot: string;
   FindRec: TFindRec;
@@ -76,7 +76,7 @@ begin
     DotNetRoot);
   Result := False;
   if FindFirst(
-       AddBackslash(DotNetRoot) + 'shared\Microsoft.WindowsDesktop.App\8.0.*',
+       AddBackslash(DotNetRoot) + 'shared\Microsoft.WindowsDesktop.App\10.0.*',
        FindRec) then
   begin
     try
@@ -116,38 +116,38 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   NeedsRestart := False;
-  if WizardSilent and not IsDotNet8DesktopRuntimeInstalled() then
-    Result := '.NET 8 Windows Desktop Runtime is required for silent installation. Install it from https://dotnet.microsoft.com/download/dotnet/8.0, then run Setup again.';
+  if WizardSilent and not IsDotNet10DesktopRuntimeInstalled() then
+    Result := '.NET 10 Windows Desktop Runtime is required for silent installation. Install it from https://dotnet.microsoft.com/download/dotnet/10.0, then run Setup again.';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
 begin
-  if (CurStep <> ssPostInstall) or IsDotNet8DesktopRuntimeInstalled() or WizardSilent then
+  if (CurStep <> ssPostInstall) or IsDotNet10DesktopRuntimeInstalled() or WizardSilent then
     Exit;
 
   if MsgBox(
-       '.NET 8 Windows Desktop Runtime 尚未安装。象棋助手已经安装，但暂时无法启动。请打开微软官方下载页面，手动下载并安装 .NET 8 Desktop Runtime（x64）后再启动助手。现在打开下载页面吗？',
+       '.NET 10 Windows Desktop Runtime 尚未安装。象棋助手已经安装，但暂时无法启动。请打开微软官方下载页面，手动下载并安装 .NET 10 Desktop Runtime（x64）后再启动助手。现在打开下载页面吗？',
        mbConfirmation, MB_YESNO) <> IDYES then
     Exit;
 
   if not ShellExec(
        'open',
-       'https://dotnet.microsoft.com/download/dotnet/8.0',
+       'https://dotnet.microsoft.com/download/dotnet/10.0',
        '',
        '',
        SW_SHOWNORMAL,
        ewNoWait,
        ErrorCode) then
     MsgBox(
-      '无法自动打开微软下载页面。请在浏览器中访问：https://dotnet.microsoft.com/download/dotnet/8.0',
+      '无法自动打开微软下载页面。请在浏览器中访问：https://dotnet.microsoft.com/download/dotnet/10.0',
       mbError, MB_OK);
 end;
 
 function CanLaunchApplication(): Boolean;
 begin
-  Result := IsDotNet8DesktopRuntimeInstalled();
+  Result := IsDotNet10DesktopRuntimeInstalled();
 end;
 
 procedure InitializeWizard();

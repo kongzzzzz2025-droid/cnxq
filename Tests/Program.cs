@@ -35,6 +35,18 @@ internal static class Program
 
         InitializeTestDataDirectories();
 
+        if (args.Length > 0 && args[0] == "--new-game-opening-tests")
+        {
+            TestEngine();
+            TestBottomSideColorInference();
+            TestResumeAfterMinimizeUsesIncrementalFastPolling();
+            TestNewGameOpeningDetection();
+            TestNewGameReset();
+            TestObservationContinuityReset();
+            Console.WriteLine("Incremental scan and new-game regression tests passed.");
+            return;
+        }
+
         if (args.Length > 0 && args[0] == "--live-update-check")
         {
             var updateService = new UpdateService();
@@ -95,6 +107,7 @@ internal static class Program
         TestPerMonitorDpiMode();
         TestClientAreaCoordinates();
         TestEngine();
+        TestBuiltInSearchReportsProgress();
         TestAdaptiveSearchLimits();
         TestQuiescenceCheckHorizon();
         TestPikafishPositionFormat();
@@ -141,12 +154,12 @@ internal static class Program
         TestRuleViolationMarkers();
         TestShortcutEmptySquareInteractions();
         TestShortcutInteractionPausesMonitoring();
-        TestResumeAfterMinimizeForcesRescan();
+        TestResumeAfterMinimizeUsesIncrementalFastPolling();
         TestTerminalStateKeepsNextGameMonitoring();
         TestMainWindowResourceCleanup();
         TestBoardScanDiagnosticsAreBounded();
         TestHintOverlayCanBeHiddenForCapture();
-        TestProvisionalRecommendationDoesNotAnimate();
+        TestProvisionalRecommendationDisplaysStaticHint();
         TestInvalidRecommendationIsReported();
         TestAnalysisProgressStopsOnUnreliableBoard();
         TestNewGameOpeningDetection();
@@ -190,6 +203,7 @@ internal static class Program
         TestRimRemovalBeforeGlyphNormalization();
         TestGlyphMaskCompletenessAssessment();
         TestRimRemovedMatchSelection();
+        TestImpossibleMaskVariantConfidenceGate();
         TestGlyphAssignmentConfidence();
         TestJointPieceAssignment();
         TestMpOpeningSamples();
@@ -823,6 +837,43 @@ internal static class Program
                 "A piece changed from the best plausible glyph candidate by global count assignment must be marked uncertain.");
     }
 
+    private static void TestImpossibleMaskVariantConfidenceGate()
+    {
+        var clearPawn = new Dictionary<char, double>
+        {
+            ['P'] = 0.18,
+            ['H'] = 0.29,
+            ['C'] = 0.30,
+            ['R'] = 0.31
+        };
+        if (!BoardVision.CanDismissImpossibleMaskVariant(
+                54, 'P', 'A', sideOrientationIsReliable: true, clearPawn) ||
+            BoardVision.CanDismissImpossibleMaskVariant(
+                54, 'P', 'A', sideOrientationIsReliable: false, clearPawn) ||
+            BoardVision.CanDismissImpossibleMaskVariant(
+                84, 'K', 'A', sideOrientationIsReliable: true,
+                new Dictionary<char, double> { ['K'] = 0.10, ['A'] = 0.18 }))
+            throw new InvalidOperationException(
+                "A mask-only mismatch was not dismissed exclusively when its alternative was illegal and the assigned piece was clear.");
+
+        var closeCandidates = new Dictionary<char, double>
+        {
+            ['P'] = 0.18,
+            ['C'] = 0.24
+        };
+        var overriddenCandidate = new Dictionary<char, double>
+        {
+            ['H'] = 0.12,
+            ['P'] = 0.18
+        };
+        if (BoardVision.CanDismissImpossibleMaskVariant(
+                54, 'P', 'A', sideOrientationIsReliable: true, closeCandidates) ||
+            BoardVision.CanDismissImpossibleMaskVariant(
+                54, 'P', 'A', sideOrientationIsReliable: true, overriddenCandidate))
+            throw new InvalidOperationException(
+                "A close or globally overridden visual assignment was incorrectly treated as certain.");
+    }
+
     private static void TestJointPieceAssignment()
     {
         var facingGenerals = new char[90];
@@ -882,6 +933,27 @@ internal static class Program
             saturatedHorseAmbiguities.Contains(54))
             throw new InvalidOperationException(
                 "Cold-start assignment did not use the saturated horse count to select a pawn.");
+
+        var partialBoard = new char[90];
+        partialBoard[4] = 'k';
+        partialBoard[26] = 'r';
+        partialBoard[42] = 'r';
+        partialBoard[60] = 'r';
+        partialBoard[54] = 'P';
+        var partialScores = new Dictionary<int, Dictionary<char, double>>
+        {
+            [4] = new() { ['k'] = 0.0 },
+            [26] = new() { ['r'] = 0.18, ['h'] = 0.26 },
+            [42] = new() { ['r'] = 0.18, ['h'] = 0.20 },
+            [60] = new() { ['r'] = 0.12, ['h'] = 0.21 },
+            [54] = new() { ['P'] = 0.10 }
+        };
+        _ = BoardVision.AssignPieceTypesWithConfidence(partialBoard, partialScores);
+        if (partialBoard[42] != 'h' ||
+            partialBoard.Count(piece => piece == 'r') != 2 ||
+            partialBoard[54] != 'P')
+            throw new InvalidOperationException(
+                "A missing opposing king disabled piece-count constraints for the side still in view.");
     }
 
     private static void TestGlyphCoreTrim()
@@ -1478,13 +1550,84 @@ internal static class Program
         if (misplacedElephantCandidate[72] != 'H')
             throw new InvalidOperationException(
                 "A piece type that cannot legally occupy its square was assigned by the global matcher.");
-        if (!MainWindow.CanAutoConfirmInitialBoard(board, Array.Empty<int>()) ||
-            MainWindow.CanAutoConfirmInitialBoard(board, new[] { 4 }) ||
-            MainWindow.CanAutoConfirmInitialBoard(new char[90], Array.Empty<int>()))
-            throw new InvalidOperationException("Initial auto-confirmation accepted an unreliable or invalid board.");
+        if (!MainWindow.CanAutoConfirmInitialBoard(
+                board, Array.Empty<int>(), isExactStandardOpening: true) ||
+            MainWindow.CanAutoConfirmInitialBoard(
+                board, new[] { 4 }, isExactStandardOpening: true) ||
+            MainWindow.CanAutoConfirmInitialBoard(
+                board, Array.Empty<int>(), isExactStandardOpening: false) ||
+            MainWindow.CanAutoConfirmInitialBoard(
+                new char[90], Array.Empty<int>(), isExactStandardOpening: true))
+            throw new InvalidOperationException(
+                "A cold-start board was auto-confirmed without an exact, unambiguous standard opening.");
+        var midgameAtColdStart = ApplyMove(board, new ChessMove(82, 65));
+        if (MainWindow.CanAutoConfirmInitialBoard(
+                midgameAtColdStart, Array.Empty<int>(), isExactStandardOpening: false))
+            throw new InvalidOperationException(
+                "A legal-looking midgame was auto-confirmed without a trusted continuity baseline.");
         var exactOpeningOccupancy = board.Select(piece => piece != '\0').ToArray();
         if (!MainWindow.MatchesExactStartingOccupancy(exactOpeningOccupancy))
             throw new InvalidOperationException("The exact opening detector rejected the full starting layout.");
+        var singleMissingOpeningPiece = (bool[])exactOpeningOccupancy.Clone();
+        singleMissingOpeningPiece[0] = false;
+        if (!OpeningPositionDetector.TryFindSingleMissingOpeningPiece(
+                singleMissingOpeningPiece, out var expectedMissingSquare) ||
+            expectedMissingSquare != 0)
+            throw new InvalidOperationException(
+                "The single missing opening piece was not identified at its expected square.");
+        var partialOpeningBoard = (char[])board.Clone();
+        partialOpeningBoard[expectedMissingSquare] = '\0';
+        if (!OpeningPositionDetector.TryFindSingleMissingOpeningPiece(
+                singleMissingOpeningPiece, out var confirmedMissingSquare) ||
+            confirmedMissingSquare != expectedMissingSquare ||
+            !MainWindow.TryInferSingleMissingOpeningPiece(
+                partialOpeningBoard,
+                singleMissingOpeningPiece,
+                new[] { expectedMissingSquare },
+                out var inferredMissingSquare) ||
+            inferredMissingSquare != expectedMissingSquare)
+            throw new InvalidOperationException(
+                "A single, non-king opening piece was not safely inferred from the stable opening layout.");
+        var missingOpeningKing = (bool[])exactOpeningOccupancy.Clone();
+        missingOpeningKing[4] = false;
+        var multipleMissingOpeningPieces = (bool[])singleMissingOpeningPiece.Clone();
+        multipleMissingOpeningPieces[1] = false;
+        if (OpeningPositionDetector.TryFindSingleMissingOpeningPiece(
+                missingOpeningKing, out _) ||
+            OpeningPositionDetector.TryFindSingleMissingOpeningPiece(
+                multipleMissingOpeningPieces, out _) ||
+            MainWindow.TryInferSingleMissingOpeningPiece(
+                new char[90], singleMissingOpeningPiece,
+                new[] { expectedMissingSquare, 1 }, out _))
+            throw new InvalidOperationException(
+                "Opening inference accepted a missing king, multiple missing pieces, or ambiguous recognition.");
+        var repairedOpeningBoard = (char[])board.Clone();
+        var repairedOpeningOccupancy = (bool[])singleMissingOpeningPiece.Clone();
+        repairedOpeningOccupancy[expectedMissingSquare] = true;
+        repairedOpeningBoard[expectedMissingSquare] = board[expectedMissingSquare];
+        if (!XiangqiEngine.TryTrackPositionFromObservation(
+                board, repairedOpeningBoard, repairedOpeningOccupancy,
+                out var unchangedTrackedOpening, out var inferredOpeningSide, out _,
+                expectedFirstSide: 1, trustPreviousPosition: true) ||
+            inferredOpeningSide != 0 ||
+            !unchangedTrackedOpening.SequenceEqual(board))
+            throw new InvalidOperationException(
+                "The inferred opening piece did not remain stable across a visually missed frame.");
+        var moveWhileOpeningPieceIsMissed = XiangqiEngine.LegalMoves(board, 1)
+            .First(move => move.From != expectedMissingSquare);
+        var movedOpeningBoard = ApplyMove(board, moveWhileOpeningPieceIsMissed);
+        movedOpeningBoard[expectedMissingSquare] = '\0';
+        var movedOpeningOccupancy = movedOpeningBoard.Select(piece => piece != '\0').ToArray();
+        movedOpeningOccupancy[expectedMissingSquare] = true;
+        movedOpeningBoard[expectedMissingSquare] = board[expectedMissingSquare];
+        if (!XiangqiEngine.TryTrackPositionFromObservation(
+                board, movedOpeningBoard, movedOpeningOccupancy,
+                out var movedTrackedOpening, out var trackedOpeningSide, out var movedTracked,
+                expectedFirstSide: 1, trustPreviousPosition: true) ||
+            trackedOpeningSide != 1 || movedTracked != moveWhileOpeningPieceIsMissed ||
+            !movedTrackedOpening.SequenceEqual(ApplyMove(board, moveWhileOpeningPieceIsMissed)))
+            throw new InvalidOperationException(
+                "A later legal move was not tracked while the inferred opening piece remained unobserved.");
         exactOpeningOccupancy[0] = false;
         if (MainWindow.MatchesExactStartingOccupancy(exactOpeningOccupancy))
             throw new InvalidOperationException("The exact opening detector accepted an incomplete starting layout.");
@@ -1702,6 +1845,7 @@ internal static class Program
             afterSeveralPlies[ply.To] = afterSeveralPlies[ply.From];
             afterSeveralPlies[ply.From] = '\0';
         }
+
         var unreliableFinalObservation = (char[])afterSeveralPlies.Clone();
         unreliableFinalObservation[9] = 'p';
         if (!XiangqiEngine.TryTrackPositionFromObservation(
@@ -2081,6 +2225,25 @@ internal static class Program
         TestSpecialMoveRules();
     }
 
+    private static void TestBuiltInSearchReportsProgress()
+    {
+        var position = XiangqiEngine.StartingPosition();
+        XiangqiAnalysisResult? progressResult = null;
+        var result = new XiangqiEngine().AnalyzeBestMove(
+            position,
+            side: 1,
+            timeLimitMilliseconds: 10_000,
+            maximumDepth: 1,
+            progress: candidate => progressResult = candidate);
+        var legalMoves = XiangqiEngine.LegalMoves(position, 1);
+        if (progressResult is not XiangqiAnalysisResult candidate ||
+            candidate.BestMove is not ChessMove move ||
+            !legalMoves.Contains(move) ||
+            candidate != result)
+            throw new InvalidOperationException(
+                "The built-in engine did not report its first completed legal search result.");
+    }
+
     private static void TestQuiescenceCheckHorizon()
     {
         var checkedPosition = MinimalPosition();
@@ -2336,7 +2499,10 @@ internal static class Program
                 isStandardOpening: true, bottomSideIsBlack: true) != 0 ||
             MainWindow.GetInitialSideToMove(
                 hasUncertainSquares: false, awaitingNewGameTurn: true,
-                isStandardOpening: true, bottomSideIsBlack: true) != 0)
+                isStandardOpening: true, bottomSideIsBlack: true) != 0 ||
+            MainWindow.GetInitialSideToMove(
+                hasUncertainSquares: false, awaitingNewGameTurn: false,
+                isStandardOpening: false, bottomSideIsBlack: false) != 0)
             throw new InvalidOperationException(
                 "Initial standard-opening turn detection did not account for bottom-side orientation or uncertainty.");
 
@@ -4163,7 +4329,7 @@ internal static class Program
             analysisStatusDivider.Height != 1 ||
             analysisStatusDivider.HorizontalAlignment != HorizontalAlignment.Stretch ||
             analysisStatusDivider.Background is not System.Windows.Media.LinearGradientBrush ||
-            !recognitionSummary.Text.Contains("无有效画面", StringComparison.Ordinal))
+            !recognitionSummary.Text.Contains("无有效识别", StringComparison.Ordinal))
             throw new InvalidOperationException("The compact window layout or action-button sizing was not applied.");
         topToolbar.Measure(new System.Windows.Size(620, 72));
         topToolbar.Arrange(new Rect(0, 0, 620, 72));
@@ -4323,7 +4489,7 @@ internal static class Program
                      firstCandidate, otherCandidate, firstCandidate, firstCandidate
                  })
         {
-            if ((bool)positionStable.Invoke(window, new object[] { candidate })! ||
+            if ((bool)positionStable.Invoke(window, new object[] { candidate, 3 })! ||
                 !((char[])windowType.GetField("renderedBoard",
                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                     .GetValue(window)!).SequenceEqual(confirmed))
@@ -4334,7 +4500,7 @@ internal static class Program
                 .Invoke(window, null);
         }
 
-        if (!(bool)positionStable.Invoke(window, new object[] { firstCandidate })!)
+        if (!(bool)positionStable.Invoke(window, new object[] { firstCandidate, 3 })!)
             throw new InvalidOperationException(
                 "A position was not accepted after three consecutive stable observations.");
 
@@ -4360,7 +4526,7 @@ internal static class Program
             !(bool)windowType.GetField("automaticRecoveryPending",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .GetValue(window)! ||
-            !(bool)windowType.GetField("forceFullBoardScan",
+            !(bool)windowType.GetField("expeditePolling",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .GetValue(window)! ||
             !((char[])windowType.GetField("manuallyConfirmedBoard",
@@ -4438,7 +4604,7 @@ internal static class Program
             typeof(MainWindow).GetMethod("ClearLatestObservation", flags)!.Invoke(window, null);
             typeof(MainWindow).GetMethod("SetStatus", flags)!.Invoke(
                 window, new object[] { "识别摘要清除测试", true });
-            if (!summary.Text.Contains("无有效画面", StringComparison.Ordinal) ||
+            if (!summary.Text.Contains("无有效识别", StringComparison.Ordinal) ||
                 !summary.Text.Contains("待确认 3 格", StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Clearing the last observation did not reset the recognition timestamp summary.");
@@ -5171,7 +5337,7 @@ internal static class Program
         }
     }
 
-    private static void TestResumeAfterMinimizeForcesRescan()
+    private static void TestResumeAfterMinimizeUsesIncrementalFastPolling()
     {
         var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-resume-{Guid.NewGuid():N}");
         var window = new MainWindow(
@@ -5194,7 +5360,7 @@ internal static class Program
             typeof(MainWindow).GetField("suppressHint", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("minimizedPaused", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("manualPaused", flags)!.SetValue(window, false);
-            typeof(MainWindow).GetField("forceFullBoardScan", flags)!.SetValue(window, false);
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("allowResync", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("lastAutoScan", flags)!.SetValue(window, DateTime.UtcNow);
             typeof(MainWindow).GetMethod("PauseForMinimizedGameWindow", flags)!.Invoke(window, null);
@@ -5202,7 +5368,7 @@ internal static class Program
             if (timer.IsEnabled ||
                 typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not null ||
                 !(bool)typeof(MainWindow).GetField("suppressHint", flags)!.GetValue(window)! ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!.GetValue(window)!)
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)!)
                 throw new InvalidOperationException(
                     "Minimizing the game did not pause polling and invalidate the old move hint.");
 
@@ -5211,10 +5377,10 @@ internal static class Program
                 timer.Interval != TimeSpan.FromMilliseconds(100) ||
                 (DateTime)typeof(MainWindow).GetField("lastAutoScan", flags)!.GetValue(window)! != DateTime.MinValue ||
                 !Equals(typeof(MainWindow).GetField("boardArea", flags)!.GetValue(window), area) ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!.GetValue(window)! ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)! ||
                 (bool)typeof(MainWindow).GetMethod("ShouldAllowOrientationInference", flags)!.Invoke(window, null)!)
                 throw new InvalidOperationException(
-                    "Restoring a known board did not trigger an immediate full scan while preserving its calibrated orientation.");
+                    "Restoring a known board did not request fast incremental polling while preserving its calibrated orientation.");
 
             timer.Stop();
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(window, null);
@@ -5400,7 +5566,7 @@ internal static class Program
         }
     }
 
-    private static void TestProvisionalRecommendationDoesNotAnimate()
+    private static void TestProvisionalRecommendationDisplaysStaticHint()
     {
         var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-provisional-{Guid.NewGuid():N}");
         var window = new MainWindow(
@@ -5416,6 +5582,8 @@ internal static class Program
             typeof(MainWindow).GetField("suppressHint", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("correctionBoard", flags)!.SetValue(window, null);
             typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(window, null);
+            typeof(MainWindow).GetField("screenGridArea", flags)!
+                .SetValue(window, new Rect(100, 100, 800, 900));
             typeof(MainWindow).GetField("automaticRecoveryPending", flags)!.SetValue(window, false);
             typeof(MainWindow).GetField("manualCorrectionActive", flags)!.SetValue(window, false);
             var revision = (int)typeof(MainWindow).GetField("analysisRevision", flags)!.GetValue(window)!;
@@ -5428,13 +5596,20 @@ internal static class Program
 
             var overlay = typeof(MainWindow).GetField("hintOverlay", flags)!.GetValue(window)!;
             if (typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not null ||
-                (bool)overlay.GetType().GetProperty("IsShowingMove")!.GetValue(overlay)! ||
+                !(bool)overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)! ||
                 !window.MoveText.Text.Contains("分析中", StringComparison.Ordinal))
                 throw new InvalidOperationException(
-                    $"A provisional search candidate started or stored an animated board hint: " +
+                    $"A provisional search candidate was not displayed distinctly on the board: " +
                     $"hint={typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window)}, " +
-                    $"overlay={overlay.GetType().GetProperty("IsShowingMove")!.GetValue(overlay)}, " +
+                    $"overlay={overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)}, " +
                     $"text={window.MoveText.Text}");
+
+            var grid = (Rect)typeof(MainWindow).GetField("screenGridArea", flags)!.GetValue(window)!;
+            overlay.GetType().GetMethod("ShowMove")!.Invoke(
+                overlay, new object[] { grid, move, false, 1d, false });
+            if ((bool)overlay.GetType().GetProperty("IsShowingProvisionalMove")!.GetValue(overlay)!)
+                throw new InvalidOperationException(
+                    "The final recommendation did not replace the provisional board hint.");
         }
 
         finally
@@ -5548,16 +5723,30 @@ internal static class Program
                 exactOpeningLayout: false) ||
             !BoardVision.ShouldAllowOrientationReinference(
                 hasTrustedOrientation: true, allowOrientationInference: true,
-                exactOpeningLayout: true))
+                exactOpeningLayout: true) ||
+            !BoardVision.ShouldAllowOrientationReinference(
+                hasTrustedOrientation: true, allowOrientationInference: true,
+                exactOpeningLayout: false, partialOpeningLayout: true) ||
+            BoardVision.ShouldAllowOrientationReinference(
+                hasTrustedOrientation: true, allowOrientationInference: false,
+                exactOpeningLayout: false, partialOpeningLayout: true))
             throw new InvalidOperationException(
                 "A trusted orientation was not restricted to an explicitly authorized exact-opening recheck.");
 
         var lockedOrientation = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: false,
             trustedOrientation: false, allowReinference: false);
-        if (lockedOrientation.BottomSideIsBlack || !lockedOrientation.IsReliable)
+        if (lockedOrientation.BottomSideIsBlack || lockedOrientation.IsReliable)
             throw new InvalidOperationException(
-                "A trusted game orientation was changed by conflicting frame-level color noise.");
+                "Conflicting frame-level evidence was accepted against a trusted game orientation.");
+
+        var trustedOrientationWithoutConflict = BoardVision.ResolveBottomSideOrientation(
+            colorEvidence: false, kingEvidence: null,
+            trustedOrientation: false, allowReinference: false);
+        if (trustedOrientationWithoutConflict.BottomSideIsBlack ||
+            !trustedOrientationWithoutConflict.IsReliable)
+            throw new InvalidOperationException(
+                "A non-conflicting trusted orientation was discarded when one evidence source was unavailable.");
 
         var confirmedNewOrientation = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: true,
@@ -5572,6 +5761,21 @@ internal static class Program
         if (ambiguousNewOrientation.BottomSideIsBlack || ambiguousNewOrientation.IsReliable)
             throw new InvalidOperationException(
                 "Conflicting orientation evidence was accepted during a new-opening recheck.");
+        var conflictingSingleNewEvidence = BoardVision.ResolveBottomSideOrientation(
+            colorEvidence: true, kingEvidence: null,
+            trustedOrientation: false, allowReinference: true);
+        if (conflictingSingleNewEvidence.BottomSideIsBlack ||
+            conflictingSingleNewEvidence.IsReliable)
+            throw new InvalidOperationException(
+                "A single signal overrode the trusted side during an opening-orientation recheck.");
+        if (!BoardVision.ResolveBottomSideOrientation(
+                colorEvidence: true, kingEvidence: null,
+                trustedOrientation: null, allowReinference: true).IsReliable ||
+            !BoardVision.ResolveBottomSideOrientation(
+                colorEvidence: null, kingEvidence: false,
+                trustedOrientation: null, allowReinference: true).IsReliable)
+            throw new InvalidOperationException(
+                "A strong standalone direction signal was discarded despite having no contradictory evidence.");
     }
 
     private static void TestProvisionalBoardOrientation()
@@ -5706,6 +5910,16 @@ internal static class Program
                 throw new InvalidOperationException(
                     "A distinct standard opening bypassed orientation inference during resynchronization.");
 
+            var openingBoard = XiangqiEngine.StartingPosition();
+            resyncFlag.SetValue(window, true);
+            if ((bool)useFallback.Invoke(window, new object?[]
+                {
+                    false, openingBoard, false, false,
+                    openingBoard.Select(piece => piece != '\0').ToArray()
+                })! || !(bool)resyncFlag.GetValue(window)!)
+                throw new InvalidOperationException(
+                    "An exact opening with unreliable direction evidence incorrectly reused the prior orientation.");
+
             resyncFlag.SetValue(window, true);
             if ((bool)useFallback.Invoke(window, new object?[]
                 {
@@ -5736,6 +5950,96 @@ internal static class Program
             var opening = XiangqiEngine.StartingPosition();
             var occupancy = opening.Select(piece => piece != '\0').ToArray();
             var detector = typeof(MainWindow).GetMethod("IsNewGameOpening", flags)!;
+            var stabilityChecker = typeof(MainWindow).GetMethod("IsPositionStable", flags)!;
+            if ((bool)stabilityChecker.Invoke(
+                    window, new object[] { opening, 2 })! ||
+                !(bool)stabilityChecker.Invoke(
+                    window, new object[] { opening, 2 })!)
+                throw new InvalidOperationException(
+                    "A verified opening candidate did not use the shortened two-frame stability check.");
+            typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(window, null);
+            typeof(MainWindow).GetField("pendingCount", flags)!.SetValue(window, 0);
+            var lastOpeningLine = (char[])opening.Clone();
+            for (var expectedPly = 1; expectedPly <= OpeningPositionDetector.MaximumOpeningRecoveryPlies;
+                 expectedPly++)
+            {
+                var movedOpeningLine = (char[])opening.Clone();
+                var movedOpeningSide = 1;
+                for (var ply = 0; ply < expectedPly; ply++)
+                {
+                    var moves = XiangqiEngine.LegalMoves(movedOpeningLine, movedOpeningSide);
+                    movedOpeningLine = ApplyMove(movedOpeningLine, moves[0]);
+                    movedOpeningSide = -movedOpeningSide;
+                }
+                lastOpeningLine = movedOpeningLine;
+
+                if (!OpeningPositionDetector.TryResolveOpeningPosition(
+                        movedOpeningLine,
+                        movedOpeningLine.Select(piece => piece != '\0').ToArray(),
+                        new HashSet<int>(),
+                        new Dictionary<int, Dictionary<char, double>>(),
+                        out var resolvedOpeningLine,
+                        out var resolvedOpeningSide) ||
+                    !resolvedOpeningLine.SequenceEqual(movedOpeningLine) ||
+                    resolvedOpeningSide != movedOpeningSide)
+                    throw new InvalidOperationException(
+                        $"A new game at ply {expectedPly} was not restored to its legal opening position.");
+                if (!OpeningPositionDetector.IsPotentialOpeningLineOccupancy(
+                        movedOpeningLine.Select(piece => piece != '\0').ToArray()))
+                    throw new InvalidOperationException(
+                        $"A legal opening position at ply {expectedPly} was not flagged for bounded restart validation.");
+            }
+
+            var onePlyOpening = ApplyMove(opening, XiangqiEngine.LegalMoves(opening, 1)[0]);
+            var twoPlyOpening = ApplyMove(
+                onePlyOpening, XiangqiEngine.LegalMoves(onePlyOpening, -1)[0]);
+            if (!OpeningPositionDetector.IsLegalContinuation(onePlyOpening, twoPlyOpening, -1))
+                throw new InvalidOperationException(
+                    "A normal early-game continuation was incorrectly treated as a fresh opening.");
+
+            XiangqiEngine.TryFindLegalMove(opening, onePlyOpening, out _, out var onePlyMove);
+            var uncertainOnePlyOpening = (char[])onePlyOpening.Clone();
+            uncertainOnePlyOpening[onePlyMove.To] = '\0';
+            var onePlyOccupancy = onePlyOpening.Select(piece => piece != '\0').ToArray();
+            if (!OpeningPositionDetector.TryResolveOpeningPosition(
+                    uncertainOnePlyOpening,
+                    onePlyOccupancy,
+                    new HashSet<int> { onePlyMove.To },
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out var ruleResolvedOpening,
+                    out _) ||
+                !ruleResolvedOpening.SequenceEqual(onePlyOpening))
+                throw new InvalidOperationException(
+                    "A uniquely determined moved piece remained unresolved despite the legal opening path.");
+
+            var visuallyConflictingOpening = (char[])onePlyOpening.Clone();
+            var reliableSquare = Enumerable.Range(0, 90)
+                .First(square => square != onePlyMove.From &&
+                                 square != onePlyMove.To &&
+                                 visuallyConflictingOpening[square] != '\0');
+            visuallyConflictingOpening[reliableSquare] =
+                char.IsUpper(visuallyConflictingOpening[reliableSquare]) ? 'p' : 'P';
+            if (OpeningPositionDetector.TryResolveOpeningPosition(
+                    visuallyConflictingOpening,
+                    onePlyOccupancy,
+                    new HashSet<int>(),
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out _,
+                    out _))
+                throw new InvalidOperationException(
+                    "A reliable visual identity conflict was overwritten by the opening prior.");
+
+            var impossibleOpeningLine = (char[])lastOpeningLine.Clone();
+            impossibleOpeningLine[40] = impossibleOpeningLine[49] = 'K';
+            if (OpeningPositionDetector.TryResolveOpeningPosition(
+                    impossibleOpeningLine,
+                    impossibleOpeningLine.Select(piece => piece != '\0').ToArray(),
+                    new HashSet<int>(),
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out _,
+                    out _))
+                throw new InvalidOperationException(
+                    "An illegal opening line was accepted as a restarted game.");
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(window, opening);
             if ((bool)detector.Invoke(window, new object[] { opening, occupancy })!)
                 throw new InvalidOperationException("The unchanged opening was incorrectly treated as a new game.");
@@ -5763,7 +6067,7 @@ internal static class Program
                 !(bool)typeof(MainWindow).GetMethod("IsPossibleNewGameOpening", flags)!
                     .Invoke(window, new object[] { opening, partialOpeningOccupancy })!)
                 throw new InvalidOperationException(
-                    "A partial opening was incorrectly committed as a new game or failed to trigger a full rescan.");
+                    "A partial opening was incorrectly committed as a new game or failed to trigger candidate verification.");
             partialOpeningOccupancy[40] = true;
             if ((bool)detector.Invoke(window, new object[] { opening, partialOpeningOccupancy })!)
                 throw new InvalidOperationException(
@@ -5776,7 +6080,7 @@ internal static class Program
                 !(bool)typeof(MainWindow).GetMethod("IsPossibleNewGameOpening", flags)!
                     .Invoke(window, new object[] { opening, noisyFullOpening })!)
                 throw new InvalidOperationException(
-                    "A noisy opening was committed without an exact position or failed to trigger full rescanning.");
+                    "A noisy opening was committed without an exact position or failed candidate verification.");
             noisyFullOpening[50] = true;
             if ((bool)detector.Invoke(window, new object[] { opening, noisyFullOpening })!)
                 throw new InvalidOperationException(
@@ -6201,9 +6505,9 @@ internal static class Program
 
             var isStable = typeof(MainWindow).GetMethod("IsPositionStable", flags)!;
             var board = XiangqiEngine.StartingPosition();
-            if ((bool)isStable.Invoke(window, new object[] { board })! ||
-                (bool)isStable.Invoke(window, new object[] { board })! ||
-                !(bool)isStable.Invoke(window, new object[] { board })! ||
+            if ((bool)isStable.Invoke(window, new object[] { board, 3 })! ||
+                (bool)isStable.Invoke(window, new object[] { board, 3 })! ||
+                !(bool)isStable.Invoke(window, new object[] { board, 3 })! ||
                 (TimeSpan)interval.GetValue(timer)! != TimeSpan.FromMilliseconds(250))
                 throw new InvalidOperationException(
                     "Polling did not return to its normal interval after three stable frames.");
@@ -6211,21 +6515,21 @@ internal static class Program
             typeof(MainWindow).GetField("sideToMove", flags)!.SetValue(window, -1);
             typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(window, null);
             typeof(MainWindow).GetField("pendingCount", flags)!.SetValue(window, 0);
-            if ((bool)isStable.Invoke(window, new object[] { board })! ||
-                (bool)isStable.Invoke(window, new object[] { board })! ||
-                !(bool)isStable.Invoke(window, new object[] { board })! ||
+            if ((bool)isStable.Invoke(window, new object[] { board, 3 })! ||
+                (bool)isStable.Invoke(window, new object[] { board, 3 })! ||
+                !(bool)isStable.Invoke(window, new object[] { board, 3 })! ||
                 (TimeSpan)interval.GetValue(timer)! != TimeSpan.FromMilliseconds(100))
                 throw new InvalidOperationException(
                     "Stable opponent-turn polling did not use the accelerated interval.");
 
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(window, board);
             typeof(MainWindow).GetField("bottomIsBlack", flags)!.SetValue(window, true);
-            typeof(MainWindow).GetField("forceFullBoardScan", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, true);
             var shouldAllowOrientationInference =
                 typeof(MainWindow).GetMethod("ShouldAllowOrientationInference", flags)!;
             if ((bool)shouldAllowOrientationInference.Invoke(window, null)!)
                 throw new InvalidOperationException(
-                    "A full rescan discarded orientation already established by a trusted position.");
+                    "A trusted resync discarded orientation already established by a trusted position.");
             typeof(MainWindow).GetField("allowResync", flags)!.SetValue(window, true);
             if ((bool)shouldAllowOrientationInference.Invoke(window, null)!)
                 throw new InvalidOperationException(
@@ -6243,7 +6547,7 @@ internal static class Program
             var getOrientationOverride = typeof(MainWindow).GetMethod("GetBottomSideOverride", flags)!;
             if (getOrientationOverride.Invoke(window, new object?[] { null }) is not true)
                 throw new InvalidOperationException(
-                    "A full rescan discarded the known bottom-side orientation.");
+                    "A resync discarded the known bottom-side orientation.");
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(window, null);
             if (getOrientationOverride.Invoke(window, new object?[] { null }) is not null)
                 throw new InvalidOperationException(
@@ -6317,7 +6621,7 @@ internal static class Program
             typeof(MainWindow).GetField("latestObservedBoard", flags)!.SetValue(
                 window, XiangqiEngine.StartingPosition());
             typeof(MainWindow).GetField("latestObservationAt", flags)!.SetValue(window, DateTime.UtcNow);
-            typeof(MainWindow).GetField("forceFullBoardScan", flags)!.SetValue(window, false);
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, false);
 
             typeof(MainWindow).GetMethod("ResetObservationContinuity", flags)!.Invoke(window, null);
 
@@ -6328,9 +6632,9 @@ internal static class Program
                 (int)typeof(MainWindow).GetField("captureVisualConfirmationFrames", flags)!.GetValue(window)! != 0 ||
                 typeof(MainWindow).GetField("latestObservedBoard", flags)!.GetValue(window) is not null ||
                 (DateTime)typeof(MainWindow).GetField("latestObservationAt", flags)!.GetValue(window)! != DateTime.MinValue ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!.GetValue(window)!)
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)!)
                 throw new InvalidOperationException(
-                    "Observation failures did not reset stability state and require a full-board rescan.");
+                    "Observation failures did not reset stability state and request fast incremental polling.");
         }
         finally
         {
@@ -6423,7 +6727,7 @@ internal static class Program
             typeof(MainWindow).GetMethod("ApplyPositionChange", flags)!.Invoke(
                 window, new object?[] { baseline, afterTwoMoves, null });
             if (!(bool)typeof(MainWindow).GetField("automaticRecoveryPending", flags)!.GetValue(window)! ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!.GetValue(window)! ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)! ||
                 window.BoardCanvas.IsHitTestVisible ||
                 typeof(MainWindow).GetField("correctionBoard", flags)!.GetValue(window) is not char[] ||
                 !((char[])typeof(MainWindow).GetField("lastBoard", flags)!.GetValue(window)!)
@@ -6757,7 +7061,7 @@ internal static class Program
             typeof(MainWindow).GetMethod("RecordTrustedPositionNode", flags)!.Invoke(
                 window, new object[] { baseline, 1, false });
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(window, baseline);
-            typeof(MainWindow).GetField("forceFullBoardScan", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, true);
             typeof(MainWindow).GetField("latestObservedBoard", flags)!.SetValue(
                 window, new char[90]);
 
@@ -6776,7 +7080,7 @@ internal static class Program
                 .GetField("relativeArea", flags)!.GetValue(window)!;
             if (nodes.Count != 1 || !savedBoard.SequenceEqual(baseline) ||
                 !lastBoard.SequenceEqual(baseline) ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!.GetValue(window)! ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)! ||
                 typeof(MainWindow).GetField("latestObservedBoard", flags)!.GetValue(window) is not null ||
                 !NearlyEqual(relativeArea, ScreenTools.ToRelativeArea(selection, client)))
                 throw new InvalidOperationException(
@@ -6815,7 +7119,7 @@ internal static class Program
             if (!restoredBoard.SequenceEqual(ApplyMove(
                     XiangqiEngine.StartingPosition(), new ChessMove(82, 65))) ||
                 restoredNodes.Count != 1 ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!
                     .GetValue(reopenedWindow)!)
                 throw new InvalidOperationException(
                     "Selecting a region after restart did not restore the saved non-opening position as a baseline for comparing the current board.");
@@ -6856,11 +7160,11 @@ internal static class Program
             var interval = (TimeSpan)timer.GetType().GetProperty("Interval")!.GetValue(timer)!;
             if (!(bool)typeof(MainWindow).GetField("automaticRecoveryPending", flags)!
                     .GetValue(window)! ||
-                !(bool)typeof(MainWindow).GetField("forceFullBoardScan", flags)!
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!
                     .GetValue(window)! ||
                 interval != TimeSpan.FromMilliseconds(100))
                 throw new InvalidOperationException(
-                    "Using a recent but pre-click observation skipped the required fresh full-board rescan.");
+                    "Using a recent but pre-click observation skipped the required fresh incremental scan.");
         }
         finally
         {
@@ -7347,6 +7651,16 @@ internal static class Program
             (FileName: "basic2.png", BottomSideIsBlack: true)
         };
 
+        var exactOpeningOccupancy = startingPosition
+            .Select(piece => piece != '\0')
+            .ToArray();
+        var missingOpeningPiece = (bool[])exactOpeningOccupancy.Clone();
+        missingOpeningPiece[0] = false;
+        if (!OpeningPositionDetector.MatchesOpeningOccupancy(missingOpeningPiece) ||
+            OpeningPositionDetector.MatchesExactOpeningOccupancy(missingOpeningPiece))
+            throw new InvalidOperationException(
+                "Opening occupancy tolerance incorrectly conflated exact and near-opening layouts.");
+
         foreach (var sample in samples)
         {
             var path = Path.Combine(AppContext.BaseDirectory, "mp", sample.FileName);
@@ -7525,17 +7839,6 @@ internal static class Program
             useGameSamples: true,
             exactSquares: new[] { 3, 54, 62, 86 }, trustedBaseline: horseOnPawnStartSquare,
             expectedTrustedSquares: new[] { 58 });
-        var identityAuditBaseline = MinimalPosition();
-        identityAuditBaseline[40] = 'P';
-        identityAuditBaseline[49] = 'c';
-        var identityAuditSwap = (char[])identityAuditBaseline.Clone();
-        identityAuditSwap[40] = 'c';
-        identityAuditSwap[49] = 'P';
-        AssertVision(identityAuditSwap, false, width: 751, height: 819,
-            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
-            scenario: "periodic identity audit detects occupied pawn-cannon swap",
-            useGameSamples: true, trustedBaseline: identityAuditBaseline,
-            expectedIdentityAuditSquares: new[] { 40, 49 });
         var horseCaptureStart = MinimalPosition();
         horseCaptureStart[40] = 'h';
         horseCaptureStart[57] = 'P';
@@ -7774,7 +8077,6 @@ internal static class Program
         IReadOnlyDictionary<char, BitmapSource[]>? learnedSamples = null,
         int[]? expectedUncertainSquares = null,
         int[]? expectedTrustedSquares = null,
-        int[]? expectedIdentityAuditSquares = null,
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, string>? uncertaintyReasonObserver = null,
         IPieceGlyphRecognizer? glyphRecognizer = null,
@@ -7920,8 +8222,7 @@ internal static class Program
             var incrementallyDetectedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
                 image, out _, out _, out _, out var incrementalUncertainSquares,
                 out var incrementalOccupancy, out var incrementalBottomSideIsBlack,
-                out var incrementalScores, out _, trustedBaseline, bottomSideIsBlackOverride: bottomIsBlack,
-                verifyAllOccupiedPieces: expectedIdentityAuditSquares is not null);
+                out var incrementalScores, out _, trustedBaseline, bottomSideIsBlackOverride: bottomIsBlack);
             if (incrementalBottomSideIsBlack != bottomIsBlack ||
                 !incrementalOccupancy.SequenceEqual(detectedOccupancy))
                 throw new InvalidOperationException(
@@ -7933,22 +8234,6 @@ internal static class Program
                     !scores.ContainsKey(trustedBaseline[square])))
                 throw new InvalidOperationException(
                     $"A trusted unchanged piece was reclassified from the current image in {scenario}.");
-
-            if (expectedIdentityAuditSquares is not null)
-            {
-                if (expectedIdentityAuditSquares.Any(square =>
-                        !incrementalOccupancy[square] ||
-                        !incrementalUncertainSquares.Contains(square) &&
-                            incrementallyDetectedBoard[square] != expected[square] ||
-                        !incrementalScores.TryGetValue(square, out var scores) ||
-                        !scores.ContainsKey(expected[square])))
-                    throw new InvalidOperationException(
-                        $"A periodic identity audit failed to recognize a pawn/cannon swap in {scenario}: " +
-                        string.Join(", ", expectedIdentityAuditSquares.Select(square =>
-                            $"{square}={incrementallyDetectedBoard[square]} expected={expected[square]} " +
-                            $"uncertain={incrementalUncertainSquares.Contains(square)} " +
-                            $"scores={(incrementalScores.TryGetValue(square, out var scores) ? string.Join("/", scores.Keys) : "none")}")));
-            }
             else if (expectedUncertainSquare is int hintedSquare)
             {
                 var uncertain = incrementalUncertainSquares.ToHashSet();

@@ -9,6 +9,7 @@ using System.Windows.Navigation;
 using System.Runtime.InteropServices;
 using System.IO;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http;
 using System.Text.Json;
 using Brushes = System.Windows.Media.Brushes;
@@ -51,7 +52,7 @@ public partial class MainWindow : Window
     private const int MaximumTrustedPositionNodes = PositionRecordStore.MaximumHistoryNodes;
     private const int MaximumHistoryRecoveryCandidates = 8;
     private const int RequiredStableFrames = 3;
-    private static readonly TimeSpan PieceIdentityVerificationInterval = TimeSpan.FromSeconds(5);
+    private const int RequiredOpeningCandidateStableFrames = 2;
     private const int AutomaticRecoveryManualFallbackFrames = 25;
     private const int BasePollingIntervalMilliseconds = 250;
     private const int OpponentPollingIntervalMilliseconds = 100;
@@ -77,7 +78,8 @@ public partial class MainWindow : Window
         Rect? Grid,
         bool BottomSideIsBlack,
         bool SideOrientationIsReliable,
-        Dictionary<int, Dictionary<char, double>> PieceScores);
+        Dictionary<int, Dictionary<char, double>> PieceScores,
+        string RecognitionMode);
 
     private BoardVision vision;
     private readonly XiangqiEngine engine = new();
@@ -144,16 +146,19 @@ public partial class MainWindow : Window
     private Dictionary<int, Dictionary<char, double>> latestObservedPieceScores = new();
     private int[] latestObservedUncertainSquares = Array.Empty<int>();
     private DateTime latestObservationAt;
+    private string latestRecognitionMode = "无有效识别";
+    private string? rejectedOpeningCandidateSignature;
     private DateTime lastAutoScan;
     private DateTime lastVisibleCapture;
     private int pendingCount;
     private int newGameOpeningCandidateFrames;
     private bool newGameAwaitingPosition;
+    private int? pendingNewGameOpeningMissingSquare;
+    private int? inferredNewGameOpeningSquare;
     private long positionVersion;
     private bool polling;
     private long boardScanSequence;
     private DateTime boardScanStartedAt;
-    private DateTime lastPieceIdentityVerificationAt = DateTime.MinValue;
     private bool updateCheckInProgress;
     private bool updateDownloadInProgress;
     private bool updateDownloadCancellationRequested;
@@ -166,7 +171,7 @@ public partial class MainWindow : Window
     private bool engineShutdownInProgress;
     private bool engineShutdownReadyToClose;
     private string? declinedUpdateVersion;
-    private bool forceFullBoardScan;
+    private bool expeditePolling;
     private bool currentScanWasIncremental;
     private bool manualPaused;
     private bool minimizedPaused;
@@ -1208,6 +1213,8 @@ public partial class MainWindow : Window
         pendingBoard = null;
         pendingCount = 0;
         newGameOpeningCandidateFrames = 0;
+        pendingNewGameOpeningMissingSquare = null;
+        rejectedOpeningCandidateSignature = null;
         timer.Interval = TimeSpan.FromMilliseconds(BasePollingIntervalMilliseconds);
         ClearLatestObservation();
         inferredSquares.Clear();
@@ -1217,9 +1224,9 @@ public partial class MainWindow : Window
         automaticRecoveryPending = false;
         automaticRecoveryUnresolvedFrames = 0;
         captureVisualConfirmationFrames = 0;
-        forceFullBoardScan = LatestTrustedPositionNode is not null ||
-                             manuallyConfirmedBoard is not null ||
-                             lastBoard is not null;
+        expeditePolling = LatestTrustedPositionNode is not null ||
+                          manuallyConfirmedBoard is not null ||
+                          lastBoard is not null;
         allowResync = false;
         currentHint = null;
         suppressHint = true;
@@ -1326,10 +1333,11 @@ public partial class MainWindow : Window
     private void ResumeFromMinimizedGameWindow()
     {
         minimizedPaused = false;
-        forceFullBoardScan = true;
+        expeditePolling = true;
         pendingBoard = null;
         pendingCount = 0;
         newGameOpeningCandidateFrames = 0;
+        pendingNewGameOpeningMissingSquare = null;
         lastAutoScan = DateTime.MinValue;
         lastVisibleCapture = DateTime.MinValue;
 
@@ -1355,7 +1363,7 @@ public partial class MainWindow : Window
         timer.Interval = TimeSpan.FromMilliseconds(PendingPollingIntervalMilliseconds);
         timer.Start();
         SetStatus(hasBoard
-            ? "游戏窗口已还原，正在全盘复核当前棋盘并恢复分析。"
+            ? "游戏窗口已还原，正在用可信局面增量识别并恢复分析。"
             : "游戏窗口已还原，正在重新定位并识别棋盘。", true);
     }
 
@@ -1440,9 +1448,9 @@ public partial class MainWindow : Window
         var visionSnapshot = vision;
         var hintOverlayHandle = hintOverlay.Handle;
         var allowOrientationInference = ShouldAllowOrientationInference();
-        var baselineSnapshot = forceFullBoardScan || allowResync
-            ? null
-            : LatestTrustedPositionNode?.Board ?? manuallyConfirmedBoard ?? lastBoard;
+        var baselineSnapshot = LatestTrustedPositionNode?.Board ??
+                               manuallyConfirmedBoard ??
+                               lastBoard;
         if (baselineSnapshot is not null)
         {
             baselineSnapshot = (char[])baselineSnapshot.Clone();
@@ -1450,15 +1458,13 @@ public partial class MainWindow : Window
                 baselineSnapshot = null;
         }
         var bottomSideOverride = GetBottomSideOverride(baselineSnapshot);
-        var verifyAllOccupiedPieces = baselineSnapshot is not null &&
-            DateTime.UtcNow - lastPieceIdentityVerificationAt >= PieceIdentityVerificationInterval;
         currentScanWasIncremental = baselineSnapshot is not null;
         var scanId = Interlocked.Increment(ref boardScanSequence);
         boardScanStartedAt = DateTime.UtcNow;
         boardScanDiagnostics.WriteThrottled(
             "scan-start", TimeSpan.FromSeconds(10), "scan-start",
             $"id={scanId} autoLocate={autoLocate} visibleFallback={tryVisibleCapture} " +
-            $"fullScan={forceFullBoardScan} identityAudit={verifyAllOccupiedPieces} " +
+            $"expeditePolling={expeditePolling} " +
             $"baseline={(baselineSnapshot is null ? "none" : "trusted")}");
         var restoreHintAfterCapture = false;
         void LogCaptureDiagnostic(string details) =>
@@ -1483,7 +1489,6 @@ public partial class MainWindow : Window
             var result = await Task.Run(() =>
                 CaptureAndReadBoard(handle, clientBounds.Value, areaSnapshot, autoLocate, tryVisibleCapture,
                     baselineSnapshot, bottomSideOverride, allowOrientationInference,
-                    verifyAllOccupiedPieces,
                     hintOverlayHandle, visionSnapshot,
                     HideHintForVisibleCapture, RestoreHintAfterVisibleCapture,
                     LogCaptureDiagnostic, scanId));
@@ -1496,7 +1501,8 @@ public partial class MainWindow : Window
                 result.Board is null ? "scan-no-board" : "scan-read",
                 $"id={scanId} image={imageSize} area={(result.Area.HasValue ? "found" : "none")} " +
                 $"pieces={result.PieceCount} uncertain={result.UncertainSquares.Length} " +
-                $"orientationReliable={result.SideOrientationIsReliable}");
+                $"orientationReliable={result.SideOrientationIsReliable} " +
+                $"recognitionMode={result.RecognitionMode}");
             if (result.Board is not null && result.PieceScores.Count > 0)
                 boardScanDiagnostics.WriteThrottled(
                     "recognition-confidence", TimeSpan.FromSeconds(10), "recognition-confidence",
@@ -1505,14 +1511,6 @@ public partial class MainWindow : Window
                 ScreenTools.GetBounds(handle) != windowBounds ||
                 ScreenTools.GetClientBounds(handle) != clientBounds)
                 return;
-            if (verifyAllOccupiedPieces && result.Board is not null)
-            {
-                lastPieceIdentityVerificationAt = DateTime.UtcNow;
-                boardScanDiagnostics.Write(
-                    "identity-audit",
-                    $"id={scanId} pieces={result.PieceCount} uncertain={result.UncertainSquares.Length} " +
-                    $"orientationReliable={result.SideOrientationIsReliable}");
-            }
             if (result.RelativeArea is Rect detectedArea)
             {
                 relativeArea = detectedArea;
@@ -1549,14 +1547,54 @@ public partial class MainWindow : Window
                 return;
             }
 
+            var startingPosition = XiangqiEngine.StartingPosition();
+            string? openingCandidateSignature = null;
+            var openingCandidateIdentityVerified = baselineSnapshot is null;
+            var baselineSideToMove = LatestTrustedPositionNode?.SideToMove ??
+                (manuallyConfirmedBoard is null ? sideToMove : manuallyConfirmedSideToMove);
+            var followsTrustedEarlyGameLine = baselineSnapshot is not null &&
+                OpeningPositionDetector.IsLegalContinuation(
+                    baselineSnapshot, result.Board, baselineSideToMove);
+            if (baselineSnapshot is not null &&
+                !manualEdits.Any(value => value) &&
+                HasPreviousGameState(startingPosition) &&
+                OpeningPositionDetector.IsPotentialOpeningLineOccupancy(result.OccupiedSquares) &&
+                !baselineSnapshot.SequenceEqual(result.Board) &&
+                !followsTrustedEarlyGameLine)
+            {
+                openingCandidateSignature = CreateOpeningCandidateSignature(result);
+                if (!string.Equals(
+                        openingCandidateSignature,
+                        rejectedOpeningCandidateSignature,
+                        StringComparison.Ordinal))
+                {
+                    result = await Task.Run(() =>
+                        ReclassifyOpeningCandidate(result, visionSnapshot));
+                    openingCandidateIdentityVerified = true;
+                    if (handle != selectedWindow || !timer.IsEnabled ||
+                        revision != analysisRevision ||
+                        ScreenTools.GetBounds(handle) != windowBounds ||
+                        ScreenTools.GetClientBounds(handle) != clientBounds)
+                        return;
+                }
+            }
+            if (result.Image is null || result.Board is null)
+                throw new InvalidOperationException(
+                    "Opening candidate reclassification unexpectedly returned an incomplete board read.");
+            var recognizedImage = result.Image;
+            var recognizedBoard = result.Board;
+
             var detectedBottomSideIsBlack = result.BottomSideIsBlack;
             boardArea = area;
             var oldGridArea = screenGridArea;
-            var detectedScreenGrid = GetScreenGrid(area, result.Image, result.Grid);
+            var detectedScreenGrid = GetScreenGrid(area, recognizedImage, result.Grid);
 
             var trustedOrientationBoard =
                 LatestTrustedPositionNode?.Board ?? manuallyConfirmedBoard ?? lastBoard;
+            var possibleNewGameOpening =
+                IsPossibleNewGameOpening(startingPosition, result.OccupiedSquares);
             if (!result.SideOrientationIsReliable &&
+                openingCandidateSignature is null &&
                 TryUseTrustedOrientationAfterAmbiguousResync(
                     result.SideOrientationIsReliable, trustedOrientationBoard,
                     bottomSideOverride, result.BottomSideIsBlack, result.OccupiedSquares))
@@ -1567,6 +1605,8 @@ public partial class MainWindow : Window
 
             if (!result.SideOrientationIsReliable)
             {
+                newGameOpeningCandidateFrames = 0;
+                pendingNewGameOpeningMissingSquare = null;
                 boardScanDiagnostics.WriteThrottled(
                     "orientation-unreliable", TimeSpan.FromSeconds(10), "orientation-unreliable",
                     $"id={scanId} occupied={result.OccupiedSquares.Count(occupied => occupied)} " +
@@ -1575,18 +1615,21 @@ public partial class MainWindow : Window
                 return;
             }
 
-            latestObservedBoard = (char[])result.Board.Clone();
-            latestObservedImage = result.Image;
+            latestObservedBoard = (char[])recognizedBoard.Clone();
+            latestObservedImage = recognizedImage;
             latestObservedGrid = result.Grid;
             latestObservedOccupancy = (bool[])result.OccupiedSquares.Clone();
             latestObservedPieceScores = result.PieceScores;
             latestObservedUncertainSquares = (int[])result.UncertainSquares.Clone();
             latestObservationAt = DateTime.UtcNow;
+            latestRecognitionMode = result.RecognitionMode;
             UpdateRecognitionSummary();
             AdoptObservedOrientationForUntrustedBoard(detectedBottomSideIsBlack);
-            var startingPosition = XiangqiEngine.StartingPosition();
             var matchesStartingOccupancy =
                 OpeningPositionDetector.MatchesOpeningOccupancy(result.OccupiedSquares);
+            var isExactStandardOpening =
+                OpeningPositionDetector.MatchesExactOpeningOccupancy(result.OccupiedSquares) &&
+                recognizedBoard.SequenceEqual(startingPosition);
 
             if (manuallyConfirmedPositionIsRuleInvalid && manuallyConfirmedBoard is not null &&
                 !matchesStartingOccupancy)
@@ -1605,10 +1648,10 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var board = result.Board;
+            var board = recognizedBoard;
             for (var i = 0; i < board.Length; i++)
                 if (manualEdits[i]) board[i] = manualPieces[i];
-            PieceCountText.Text = $"{result.PieceCount} 枚棋子 · 9 × 10";
+            PieceCountText.Text = $"{board.Count(piece => piece != '\0')} 枚棋子 · 9 × 10";
             var uncertainSquares = result.UncertainSquares
                 .Where(square => !manualEdits[square])
                 .ToHashSet();
@@ -1616,32 +1659,136 @@ public partial class MainWindow : Window
                 if (!manualEdits[square] && (board[square] != '\0') != result.OccupiedSquares[square])
                     uncertainSquares.Add(square);
 
-            var possibleNewGameOpening =
-                IsPossibleNewGameOpening(startingPosition, result.OccupiedSquares);
-            var isNewGameOpening = IsNewGameOpening(startingPosition, result.OccupiedSquares);
-            if (isNewGameOpening)
-                newGameOpeningCandidateFrames++;
-            else
-                newGameOpeningCandidateFrames = 0;
-            if (possibleNewGameOpening && currentScanWasIncremental)
+            if (inferredNewGameOpeningSquare is int observedInferredSquare &&
+                result.OccupiedSquares[observedInferredSquare] &&
+                board[observedInferredSquare] == startingPosition[observedInferredSquare])
             {
-                forceFullBoardScan = true;
-                pendingBoard = null;
-                pendingCount = 0;
-                timer.Interval = TimeSpan.FromMilliseconds(PendingPollingIntervalMilliseconds);
-                PieceCountText.Text = "32 枚棋子 · 正在复核新局";
-                SetStatus("检测到标准开局占位候选，正在全盘复核；确认稳定后自动清理上一局并开始新局。", true);
-                return;
+                inferredNewGameOpeningSquare = null;
+                inferredSquares.Remove(observedInferredSquare);
+            }
+            var isNewGameOpening = IsNewGameOpening(startingPosition, result.OccupiedSquares);
+            char[]? resolvedNewGameOpeningLine = null;
+            var resolvedNewGameOpeningSide = 0;
+            if (!isNewGameOpening &&
+                openingCandidateIdentityVerified &&
+                HasPreviousGameState(startingPosition) &&
+                OpeningPositionDetector.TryResolveOpeningPosition(
+                    board, result.OccupiedSquares, uncertainSquares,
+                    result.PieceScores,
+                    out var resolvedOpeningLine, out var openingLineSide))
+            {
+                var previousTrustedPosition =
+                    LatestTrustedPositionNode?.Board ?? manuallyConfirmedBoard ?? lastBoard;
+                var previousSideToMove = LatestTrustedPositionNode?.SideToMove ??
+                    (manuallyConfirmedBoard is null ? sideToMove : manuallyConfirmedSideToMove);
+                var isRecentLegalContinuation = previousTrustedPosition is not null &&
+                    OpeningPositionDetector.IsLegalContinuation(
+                        previousTrustedPosition,
+                        resolvedOpeningLine,
+                        previousSideToMove);
+                if (!isRecentLegalContinuation &&
+                    (previousTrustedPosition is null ||
+                     !previousTrustedPosition.SequenceEqual(resolvedOpeningLine)))
+                {
+                    resolvedNewGameOpeningLine = resolvedOpeningLine;
+                    resolvedNewGameOpeningSide = openingLineSide;
+                    rejectedOpeningCandidateSignature = null;
+                }
+            }
+            else if (openingCandidateIdentityVerified &&
+                     openingCandidateSignature is not null)
+                rejectedOpeningCandidateSignature = openingCandidateSignature;
+            var inferredOpeningSquare = -1;
+            if (!manualEdits.Any(value => value) &&
+                inferredNewGameOpeningSquare is int previouslyInferredSquare &&
+                lastBoard is not null &&
+                lastBoard.AsSpan().SequenceEqual(startingPosition) &&
+                TryInferSingleMissingOpeningPiece(
+                    board, result.OccupiedSquares, uncertainSquares, out var observedMissingSquare) &&
+                observedMissingSquare == previouslyInferredSquare)
+            {
+                inferredOpeningSquare = observedMissingSquare;
+            }
+            else if (!manualEdits.Any(value => value) &&
+                     possibleNewGameOpening &&
+                     !currentScanWasIncremental &&
+                     TryInferSingleMissingOpeningPiece(
+                         board, result.OccupiedSquares, uncertainSquares, out var candidateMissingSquare))
+            {
+                inferredOpeningSquare = candidateMissingSquare;
             }
 
+            var isNewGameRestartCandidate =
+                isNewGameOpening ||
+                resolvedNewGameOpeningLine is not null ||
+                inferredOpeningSquare >= 0 && possibleNewGameOpening;
+            var isNewGameOpeningCandidate =
+                isNewGameOpening ||
+                resolvedNewGameOpeningLine is not null ||
+                inferredOpeningSquare >= 0;
+            if (isNewGameOpeningCandidate)
+            {
+                var candidateMissingSquare = resolvedNewGameOpeningLine is not null
+                    ? -2
+                    : inferredOpeningSquare >= 0
+                        ? inferredOpeningSquare
+                        : (int?)null;
+                if (pendingNewGameOpeningMissingSquare == candidateMissingSquare)
+                    newGameOpeningCandidateFrames++;
+                else
+                {
+                    pendingNewGameOpeningMissingSquare = candidateMissingSquare;
+                    newGameOpeningCandidateFrames = 1;
+                }
+            }
+            else
+            {
+                newGameOpeningCandidateFrames = 0;
+                pendingNewGameOpeningMissingSquare = null;
+            }
+            if (inferredOpeningSquare >= 0)
+            {
+                board = (char[])startingPosition.Clone();
+                uncertainSquares.Clear();
+            }
             var trustedNode = LatestTrustedPositionNode;
             var hasTrustedPosition = trustedNode is not null || manuallyConfirmedBoard is not null;
             var referenceBoard = trustedNode?.Board ?? manuallyConfirmedBoard ?? lastBoard;
             var expectedFirstSide = trustedNode?.SideToMove ??
                 (manuallyConfirmedBoard is null ? sideToMove : manuallyConfirmedSideToMove);
-            if (referenceBoard is not null && correctionBoard is null && !manualEdits.Any(value => value) &&
+            var trackingOccupancy = result.OccupiedSquares;
+            if (!manualEdits.Any(value => value) &&
+                inferredNewGameOpeningSquare is int inferredSquare &&
+                referenceBoard is not null &&
+                referenceBoard[inferredSquare] != '\0' &&
+                !trackingOccupancy[inferredSquare] &&
+                uncertainSquares.Contains(inferredSquare))
+            {
+                var observationTracksInferredPieceMove =
+                    XiangqiEngine.TryTrackPositionFromObservationWithDiagnostics(
+                        referenceBoard, board, trackingOccupancy,
+                        out _, out var inferredPieceMovingSide, out var inferredPieceMove,
+                        out _, uncertainSquares, expectedFirstSide,
+                        hasTrustedPosition, result.PieceScores) &&
+                    inferredPieceMovingSide is 1 or -1 &&
+                    inferredPieceMove.From == inferredSquare;
+                if (observationTracksInferredPieceMove)
+                {
+                    inferredNewGameOpeningSquare = null;
+                    inferredSquares.Remove(inferredSquare);
+                }
+                else
+                {
+                    trackingOccupancy = (bool[])trackingOccupancy.Clone();
+                    trackingOccupancy[inferredSquare] = true;
+                    board[inferredSquare] = referenceBoard[inferredSquare];
+                    uncertainSquares.Remove(inferredSquare);
+                }
+            }
+            if (inferredOpeningSquare < 0 &&
+                referenceBoard is not null && correctionBoard is null && !manualEdits.Any(value => value) &&
                 XiangqiEngine.TryPreservePositionDuringPieceLift(
-                    referenceBoard, board, result.OccupiedSquares, uncertainSquares, out var stablePosition))
+                    referenceBoard, board, trackingOccupancy, uncertainSquares, out var stablePosition))
             {
                 pendingBoard = null;
                 pendingCount = 0;
@@ -1663,10 +1810,12 @@ public partial class MainWindow : Window
             var recoveredFromHistory = false;
             var recoveredHistorySideToMove = 0;
             var trackingFailure = PositionTrackingFailureReason.None;
-            if (isNewGameOpening)
+            if (isNewGameRestartCandidate)
             {
-                forceFullBoardScan = true;
-                board = (char[])startingPosition.Clone();
+                expeditePolling = true;
+                board = resolvedNewGameOpeningLine is not null
+                    ? (char[])resolvedNewGameOpeningLine.Clone()
+                    : (char[])startingPosition.Clone();
                 uncertainSquares.Clear();
                 occupancyConfirmed = true;
                 positionRecoveryDiagnostic = null;
@@ -1683,12 +1832,12 @@ public partial class MainWindow : Window
                      referenceBoard is not null)
             {
                 uncertainSquares.UnionWith(
-                    FindStaleCaptureSquares(referenceBoard, board, result.OccupiedSquares));
+                    FindStaleCaptureSquares(referenceBoard, board, trackingOccupancy));
                 var recentHistoryPosition = Array.Empty<char>();
                 var recentHistorySideToMove = 0;
                 var matchedRecentHistory = hasTrustedPosition &&
                     TryTrackFromTrustedHistory(
-                        board, result.OccupiedSquares, uncertainSquares,
+                        board, trackingOccupancy, uncertainSquares,
                         out recentHistoryPosition, out recentHistorySideToMove,
                         allowMultiPlyRecovery: false) &&
                     !recentHistoryPosition.SequenceEqual(referenceBoard);
@@ -1703,7 +1852,7 @@ public partial class MainWindow : Window
                     recoveredHistorySideToMove = recentHistorySideToMove;
                 }
                 else if (XiangqiEngine.TryTrackPositionFromObservationWithDiagnostics(
-                        referenceBoard, board, result.OccupiedSquares, out var trackedPosition,
+                        referenceBoard, board, trackingOccupancy, out var trackedPosition,
                         out var trackedSide, out _, out trackingFailure, uncertainSquares,
                         expectedFirstSide, hasTrustedPosition, result.PieceScores))
                 {
@@ -1716,7 +1865,7 @@ public partial class MainWindow : Window
                 }
                 else if (hasTrustedPosition &&
                          TryTrackFromTrustedHistory(
-                             board, result.OccupiedSquares, uncertainSquares,
+                             board, trackingOccupancy, uncertainSquares,
                              out var historyPosition, out recoveredHistorySideToMove))
                 {
                     positionRecoveryDiagnostic = null;
@@ -1747,7 +1896,7 @@ public partial class MainWindow : Window
                     .ToArray();
             var captureVisuallyConfirmed = referenceBoard is null ||
                 XiangqiEngine.IsCaptureObservationVisuallyConfirmed(
-                    referenceBoard, board, result.OccupiedSquares, result.PieceScores);
+                    referenceBoard, board, trackingOccupancy, result.PieceScores);
             if (referenceBoard is not null &&
                 (occupancyDifferences.Length > 0 ||
                  pieceIdentityDifferences.Length > 0 ||
@@ -1762,7 +1911,7 @@ public partial class MainWindow : Window
                     $"tracking={trackingFailure} resolved={occupancyConfirmed} history={recoveredFromHistory} " +
                     $"captureVisual={captureVisuallyConfirmed}");
             }
-            if (!isNewGameOpening && !captureVisuallyConfirmed)
+            if (!isNewGameOpeningCandidate && !captureVisuallyConfirmed)
             {
                 WaitForCaptureVisualConfirmation();
                 return;
@@ -1788,7 +1937,7 @@ public partial class MainWindow : Window
                 if (referenceBoard is not null)
                 {
                     var occupancyUnchanged = Enumerable.Range(0, referenceBoard.Length)
-                        .All(square => (referenceBoard[square] != '\0') == result.OccupiedSquares[square]);
+                        .All(square => (referenceBoard[square] != '\0') == trackingOccupancy[square]);
                     if (occupancyUnchanged &&
                         MatchesReliableSquares(referenceBoard, board, uncertainSquares))
                     {
@@ -1797,11 +1946,11 @@ public partial class MainWindow : Window
                         inferredSquares.Clear();
                     }
                     else if (XiangqiEngine.TryInferLegalMoveFromPartialPosition(
-                                 referenceBoard, board, result.OccupiedSquares, uncertainSquares,
+                                 referenceBoard, board, trackingOccupancy, uncertainSquares,
                                  out var inferred, out var inferredSide, out var inferredMove,
                                  expectedFirstSide) &&
-                             !result.OccupiedSquares[inferredMove.From] &&
-                             result.OccupiedSquares[inferredMove.To] &&
+                             !trackingOccupancy[inferredMove.From] &&
+                             trackingOccupancy[inferredMove.To] &&
                              (uncertainSquares.Contains(inferredMove.To) ||
                               char.IsUpper(board[inferredMove.To]) ==
                               char.IsUpper(referenceBoard[inferredMove.From])))
@@ -1815,7 +1964,9 @@ public partial class MainWindow : Window
                     }
                 }
                 var canSeedFirstBoard = lastBoard is null && manuallyConfirmedBoard is null &&
-                                        CanAutoConfirmInitialBoard(board, uncertainSquares);
+                                        LatestTrustedPositionNode is null &&
+                                        CanAutoConfirmInitialBoard(
+                                            board, uncertainSquares, isExactStandardOpening);
                 if (!resolved && !canSeedFirstBoard)
                 {
                     if (!automaticRecoveryPending && ShouldCompareWithCalibration())
@@ -1833,7 +1984,7 @@ public partial class MainWindow : Window
                     pendingCount = 0;
                     correctionBoard = (char[])board.Clone();
                     BoardCanvas.IsHitTestVisible = true;
-                    PieceCountText.Text = $"{result.PieceCount} 枚棋子 · {uncertainSquares.Count} 处待推断";
+                    PieceCountText.Text = $"{board.Count(piece => piece != '\0')} 枚棋子 · {uncertainSquares.Count} 处待推断";
                     MoveText.Text = "待校正 · 暂无推荐";
                     RenderBoard(board, inferredSquares);
                     SetStatus($"有 {uncertainSquares.Count} 处无法可靠识别。选择校正棋子后左键点对应格；右键清空。", true);
@@ -1841,10 +1992,20 @@ public partial class MainWindow : Window
                 }
                 PieceCountText.Text = resolved
                     ? $"{board.Count(piece => piece != '\0')} 枚棋子 · 可信校正已补全"
-                    : $"{result.PieceCount} 枚棋子 · {uncertainSquares.Count} 处推断";
+                    : $"{board.Count(piece => piece != '\0')} 枚棋子 · {uncertainSquares.Count} 处推断";
             }
             else
                 inferredSquares.Clear();
+            var inferredSquareToMark = inferredOpeningSquare;
+            if (inferredSquareToMark < 0 &&
+                inferredNewGameOpeningSquare is int retainedInferredSquare &&
+                lastBoard is not null &&
+                board[retainedInferredSquare] != '\0' &&
+                board[retainedInferredSquare] == lastBoard[retainedInferredSquare] &&
+                !result.OccupiedSquares[retainedInferredSquare])
+                inferredSquareToMark = retainedInferredSquare;
+            if (inferredSquareToMark >= 0)
+                inferredSquares.Add(inferredSquareToMark);
 
             if (!occupancyConfirmed && result.PieceCount < 2)
             {
@@ -1892,13 +2053,17 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (!IsPositionStable(board))
+            if (!IsPositionStable(
+                    board,
+                    isNewGameRestartCandidate
+                        ? RequiredOpeningCandidateStableFrames
+                        : RequiredStableFrames))
             {
                 ShowPendingPosition();
                 return;
             }
 
-            forceFullBoardScan = false;
+            expeditePolling = false;
             bottomIsBlack = detectedBottomSideIsBlack;
             screenGridArea = detectedScreenGrid;
             if (lastBoard is not null && lastBoard.SequenceEqual(board) &&
@@ -1906,38 +2071,60 @@ public partial class MainWindow : Window
                 (!oldGridArea.HasValue || !NearlyEqual(oldGridArea.Value, newGrid, 1.0)))
                 hintOverlay.ShowMove(newGrid, existingHint, false, ScreenTools.GetDpiScale(handle));
 
-            if (isNewGameOpening &&
-                !currentScanWasIncremental &&
-                newGameOpeningCandidateFrames >= RequiredStableFrames)
+            if (isNewGameRestartCandidate &&
+                newGameOpeningCandidateFrames >= RequiredOpeningCandidateStableFrames)
             {
                 boardScanDiagnostics.Write(
                     "opening-confirmed",
-                    $"id={scanId} stableFrames={newGameOpeningCandidateFrames} bottomBlack={result.BottomSideIsBlack}");
+                    $"id={scanId} stableFrames={newGameOpeningCandidateFrames} " +
+                    $"inferredSquare={inferredOpeningSquare} bottomBlack={result.BottomSideIsBlack}");
                 ResetGameTrackingState(clearBoardRegion: false);
+                inferredNewGameOpeningSquare =
+                    inferredOpeningSquare >= 0 ? inferredOpeningSquare : null;
                 bottomIsBlack = result.BottomSideIsBlack;
                 screenGridArea = GetScreenGrid(area, result.Image, result.Grid);
                 latestObservedBoard = (char[])board.Clone();
                 latestObservedOccupancy = (bool[])result.OccupiedSquares.Clone();
-                latestObservedUncertainSquares = (int[])result.UncertainSquares.Clone();
+                latestObservedPieceScores = result.PieceScores;
+                latestObservedUncertainSquares = resolvedNewGameOpeningLine is not null
+                    ? Array.Empty<int>()
+                    : (int[])result.UncertainSquares.Clone();
                 latestObservationAt = DateTime.UtcNow;
+                latestRecognitionMode = result.RecognitionMode;
                 UpdateRecognitionSummary();
-                lastBoard = (char[])startingPosition.Clone();
-                pendingBoard = (char[])startingPosition.Clone();
+                var confirmedNewGameBoard = resolvedNewGameOpeningLine is not null
+                    ? (char[])resolvedNewGameOpeningLine.Clone()
+                    : (char[])startingPosition.Clone();
+                lastBoard = confirmedNewGameBoard;
+                pendingBoard = (char[])confirmedNewGameBoard.Clone();
                 pendingCount = 2;
-                sideToMove = GetOpeningSideToMove(bottomIsBlack);
+                sideToMove = resolvedNewGameOpeningLine is not null
+                    ? resolvedNewGameOpeningSide
+                    : GetOpeningSideToMove(bottomIsBlack);
                 suppressHint = false;
                 var saveWarning = RecordTrustedPositionNode(
-                    startingPosition, sideToMove, refreshSavedRecord: true);
+                    confirmedNewGameBoard, sideToMove, refreshSavedRecord: true);
                 CalibrationStatusText.Text = "新局已识别";
-                PieceCountText.Text = "32 枚棋子 · 新局";
+                if (inferredOpeningSquare >= 0)
+                    inferredSquares.Add(inferredOpeningSquare);
+                var confirmedPieceCount = confirmedNewGameBoard.Count(piece => piece != '\0');
+                PieceCountText.Text = resolvedNewGameOpeningLine is not null
+                    ? $"{confirmedPieceCount} 枚棋子 · 已恢复新局开局着数"
+                    : inferredOpeningSquare >= 0
+                        ? "32 枚棋子 · 新局 · 1 处开局先验补全"
+                        : "32 枚棋子 · 新局";
                 BoardCanvas.IsHitTestVisible = true;
-                RenderBoard(startingPosition);
+                RenderBoard(confirmedNewGameBoard, inferredSquares);
                 if (selectedWindow != IntPtr.Zero && !ScreenTools.IsMinimized(selectedWindow))
                     timer.Start();
                 SetStatus(WithSaveWarning(
-                    "检测到稳定的标准开局，已清理上一局状态并建立新的可信节点。",
+                    resolvedNewGameOpeningLine is not null
+                        ? "检测到稳定的新局并已沿合法开局着数恢复当前局面，已清理上一局状态并建立新节点。"
+                        : inferredOpeningSquare >= 0
+                            ? "检测到稳定的新局开局；一个非将帅棋子连续未识别，已按标准开局先验补全并用橙圈标记。"
+                            : "检测到稳定的标准开局，已清理上一局状态并建立新的可信节点。",
                     saveWarning), timer.IsEnabled);
-                Recommend((char[])startingPosition.Clone());
+                Recommend((char[])confirmedNewGameBoard.Clone());
                 return;
             }
 
@@ -1959,6 +2146,30 @@ public partial class MainWindow : Window
             RenderBoard(board, inferredSquares);
             if (lastBoard is null)
             {
+                var hasTrustedInitialPosition =
+                    manuallyConfirmedBoard is not null || LatestTrustedPositionNode is not null;
+                if (!hasTrustedInitialPosition &&
+                    !CanAutoConfirmInitialBoard(
+                        board, inferredSquares, isExactStandardOpening))
+                {
+                    correctionBoard = (char[])board.Clone();
+                    pendingBoard = null;
+                    pendingCount = 0;
+                    BoardCanvas.IsHitTestVisible = true;
+                    suppressHint = true;
+                    InvalidateAnalysis();
+                    currentHint = null;
+                    hintOverlay.Clear();
+                    CalibrationStatusText.Text = "识别待核对";
+                    PieceCountText.Text =
+                        $"{board.Count(piece => piece != '\0')} 枚棋子 · 首次局面待确认";
+                    MoveText.Text = "请核对局面";
+                    SetStatus(
+                        "当前画面不是精确标准开局，且没有上次可信棋盘可验证连续走子；合法性不能证明识别正确。请核对棋盘并点击“完成校正”建立可信基准。",
+                        true);
+                    return;
+                }
+
                 lastBoard = board;
                 allowResync = false;
                 var awaitingNewGameTurn = newGameAwaitingPosition;
@@ -1966,10 +2177,11 @@ public partial class MainWindow : Window
                 sideToMove = GetInitialSideToMove(
                     inferredSquares.Count > 0,
                     awaitingNewGameTurn,
-                    OpeningPositionDetector.MatchesExactOpeningOccupancy(result.OccupiedSquares),
+                    isExactStandardOpening,
                     bottomIsBlack);
                 suppressHint = sideToMove == 0;
-                if (manuallyConfirmedBoard is null && CanAutoConfirmInitialBoard(board, inferredSquares))
+                if (manuallyConfirmedBoard is null &&
+                    CanAutoConfirmInitialBoard(board, inferredSquares, isExactStandardOpening))
                 {
                     var saveWarning = RecordTrustedPositionNode(board, sideToMove);
                     CalibrationStatusText.Text = "已自动确认";
@@ -2186,7 +2398,6 @@ public partial class MainWindow : Window
         char[]? trustedBaseline,
         bool? bottomSideIsBlackOverride,
         bool allowOrientationInference,
-        bool verifyAllOccupiedPieces,
         IntPtr hintOverlayHandle,
         BoardVision visionSnapshot,
         Action hideHintForVisibleCapture,
@@ -2220,7 +2431,8 @@ public partial class MainWindow : Window
             if (detected is null)
                 return new BoardReadResult(
                     null, null, null, null, 0, Array.Empty<int>(), Array.Empty<bool>(), null, false,
-                    false, new Dictionary<int, Dictionary<char, double>>());
+                    false, new Dictionary<int, Dictionary<char, double>>(),
+                    trustedBaseline is null ? "全盘识别" : "增量识别");
 
             relative = new Rect(
                 detected.Value.Left / fullClientArea.PixelWidth,
@@ -2244,15 +2456,73 @@ public partial class MainWindow : Window
             image, out var pieces, out var grid, out _, out var uncertainSquares,
             out var occupiedSquares, out var bottomSideIsBlack, out var pieceScores,
             out var sideOrientationIsReliable, trustedBaseline, bottomSideIsBlackOverride,
-            allowOrientationInference, verifyAllOccupiedPieces);
+            allowOrientationInference);
+        var recognitionMode = trustedBaseline is not { Length: 90 } ||
+                              !XiangqiEngine.IsValidPosition(trustedBaseline)
+            ? "全盘识别"
+            : "增量识别";
         captureDiagnostic(
             $"board-read scan={scanId} image={image.PixelWidth}x{image.PixelHeight} " +
             $"pieces={pieces} uncertain={uncertainSquares.Length} " +
             $"orientationReliable={sideOrientationIsReliable} " +
+            $"recognitionMode={recognitionMode} " +
             $"occupied={occupiedSquares.Count(occupied => occupied)}");
         return new BoardReadResult(
             autoLocate ? relative : null, area, image, board, pieces, uncertainSquares,
-            occupiedSquares, grid, bottomSideIsBlack, sideOrientationIsReliable, pieceScores);
+            occupiedSquares, grid, bottomSideIsBlack, sideOrientationIsReliable, pieceScores,
+            recognitionMode);
+    }
+
+    private static string CreateOpeningCandidateSignature(BoardReadResult result)
+    {
+        var boardSignature = result.Board is null ? "" : new string(result.Board);
+        var occupancySignature = new string(
+            result.OccupiedSquares.Select(occupied => occupied ? '1' : '0').ToArray());
+        var uncertaintySignature = string.Join(
+            ",", result.UncertainSquares.OrderBy(square => square));
+        var scoreSignature = string.Join(
+            ";",
+            result.PieceScores
+                .OrderBy(entry => entry.Key)
+                .SelectMany(entry => entry.Value
+                    .OrderBy(score => score.Key)
+                    .Select(score =>
+                        $"{entry.Key}:{score.Key}:{score.Value.ToString("F3", CultureInfo.InvariantCulture)}")));
+        return $"{boardSignature}|{occupancySignature}|{uncertaintySignature}|{scoreSignature}";
+    }
+
+    private static BoardReadResult ReclassifyOpeningCandidate(
+        BoardReadResult current,
+        BoardVision visionSnapshot)
+    {
+        if (current.Image is null)
+            return current;
+
+        var board = visionSnapshot.Read(
+            current.Image,
+            out var pieces,
+            out var grid,
+            out _,
+            out var uncertainSquares,
+            out var occupiedSquares,
+            out var bottomSideIsBlack,
+            out var pieceScores,
+            out var sideOrientationIsReliable,
+            trustedBaseline: null,
+            bottomSideIsBlackOverride: null,
+            allowOrientationInference: true);
+        return current with
+        {
+            Board = board,
+            PieceCount = pieces,
+            UncertainSquares = uncertainSquares,
+            OccupiedSquares = occupiedSquares,
+            Grid = grid,
+            BottomSideIsBlack = bottomSideIsBlack,
+            SideOrientationIsReliable = sideOrientationIsReliable,
+            PieceScores = pieceScores,
+            RecognitionMode = "新局候选规则校验"
+        };
     }
 
     private static bool NearlyEqual(Rect first, Rect second, double tolerance) =>
@@ -2635,10 +2905,7 @@ public partial class MainWindow : Window
             occupiedSquares.Length != 90)
             return false;
 
-        var isDifferentNewGameOpening =
-            OpeningPositionDetector.MatchesExactOpeningOccupancy(occupiedSquares) &&
-            FindPositionConflictSquares(trustedBoard, occupiedSquares).Count > 0;
-        if (isDifferentNewGameOpening)
+        if (OpeningPositionDetector.MatchesExactOpeningOccupancy(occupiedSquares))
             return false;
 
         allowResync = false;
@@ -2699,7 +2966,9 @@ public partial class MainWindow : Window
             true);
     }
 
-    private bool IsPositionStable(char[] board)
+    private bool IsPositionStable(
+        char[] board,
+        int requiredStableFrames = RequiredStableFrames)
     {
         if (pendingBoard is not null && pendingBoard.SequenceEqual(board))
             pendingCount++;
@@ -2708,7 +2977,7 @@ public partial class MainWindow : Window
             pendingBoard = (char[])board.Clone();
             pendingCount = 1;
         }
-        var stable = pendingCount >= RequiredStableFrames;
+        var stable = pendingCount >= requiredStableFrames;
         if (stable)
             SetPollingIntervalForSide();
         return stable;
@@ -2732,7 +3001,7 @@ public partial class MainWindow : Window
             ? 0
             : isStandardOpening
                 ? GetOpeningSideToMove(bottomSideIsBlack)
-                : 1;
+                : 0;
 
     private bool IsNewGameOpening(char[] startingPosition, bool[] occupiedSquares)
     {
@@ -2743,6 +3012,25 @@ public partial class MainWindow : Window
     private bool IsPossibleNewGameOpening(char[] startingPosition, bool[] occupiedSquares) =>
         HasPreviousGameState(startingPosition) &&
         OpeningPositionDetector.MatchesOpeningOccupancy(occupiedSquares);
+
+    internal static bool TryInferSingleMissingOpeningPiece(
+        char[] observedBoard,
+        bool[] occupiedSquares,
+        IReadOnlyCollection<int> uncertainSquares,
+        out int missingSquare)
+    {
+        missingSquare = -1;
+        if (observedBoard.Length != 90 ||
+            !OpeningPositionDetector.TryFindSingleMissingOpeningPiece(
+                occupiedSquares, out missingSquare) ||
+            uncertainSquares.Count != 1 ||
+            !uncertainSquares.Contains(missingSquare))
+            return false;
+
+        var expectedBoard = XiangqiEngine.StartingPosition();
+        expectedBoard[missingSquare] = '\0';
+        return observedBoard.AsSpan().SequenceEqual(expectedBoard);
+    }
 
     private bool HasPreviousGameState(char[] startingPosition) =>
         newGameAwaitingPosition ||
@@ -2802,7 +3090,7 @@ public partial class MainWindow : Window
                 manuallyConfirmedPositionIsRuleInvalid = false;
                 lastBoard = (char[])trustedBoard.Clone();
                 BeginAutomaticRecovery();
-                forceFullBoardScan = true;
+                expeditePolling = true;
                 positionRecoveryDiagnostic = "检测到多步变化，正在用视觉证据和合法走法自动恢复";
                 ShowTrustedPositionAwaitingReliableObservation(current);
                 return;
@@ -2833,6 +3121,12 @@ public partial class MainWindow : Window
 
         if (!hasSingleMove)
             movingSide = verifiedMovingSide!.Value;
+        if (inferredNewGameOpeningSquare is int inferredSquare &&
+            previous[inferredSquare] != current[inferredSquare])
+        {
+            inferredNewGameOpeningSquare = null;
+            inferredSquares.Remove(inferredSquare);
+        }
         allowResync = false;
         InvalidateAnalysis();
         recommendationFailureBoard = null;
@@ -3034,9 +3328,17 @@ public partial class MainWindow : Window
             return new RecommendationResult(analysis.BestMove, analysis.Score);
         }
 
+        var builtInLegalMoves = XiangqiEngine.LegalMoves(position, side);
         var builtIn = engine.AnalyzeBestMove(
             position, side, cancellationToken, searchLimits.TimeLimitMilliseconds,
-            positionHistory: searchHistory, maximumDepth: searchLimits.MaximumDepth);
+            positionHistory: searchHistory,
+            maximumDepth: searchLimits.MaximumDepth,
+            progress: candidate =>
+            {
+                if (candidate.BestMove is ChessMove move &&
+                    builtInLegalMoves.Contains(move))
+                    progress.Report(new RecommendationResult(move, $"cp {candidate.Score}"));
+            });
         return new RecommendationResult(builtIn.BestMove, $"cp {builtIn.Score}");
     }
 
@@ -3358,6 +3660,13 @@ public partial class MainWindow : Window
         MoveText.Text =
             $"{name}  {Coordinate(move.From)} → {Coordinate(move.To)}{inferredNote}（分析中）";
         UpdateWinningChance(recommendation.SearchScore);
+        if (screenGridArea is Rect gridArea)
+        {
+            var dpiScale = selectedWindow == IntPtr.Zero
+                ? 1
+                : ScreenTools.GetDpiScale(selectedWindow);
+            hintOverlay.ShowMove(gridArea, move, false, dpiScale, provisional: true);
+        }
         SetStatus(
             "当前显示合法候选；完整分析完成后会自动更新。走子后将自动识别并刷新。",
             timer.IsEnabled);
@@ -4398,8 +4707,8 @@ public partial class MainWindow : Window
     {
         var pendingSquares = CountMarkedCorrectionSquares();
         RecognitionSummaryText.Text = latestObservationAt == DateTime.MinValue
-            ? $"待确认 {pendingSquares} 格 · 推断 {inferredSquares.Count} 格 · 无有效画面"
-            : $"待确认 {pendingSquares} 格 · 推断 {inferredSquares.Count} 格 · " +
+            ? $"识别模式：无有效识别 · 待确认 {pendingSquares} 格 · 推断 {inferredSquares.Count} 格"
+            : $"识别模式：{latestRecognitionMode} · 待确认 {pendingSquares} 格 · 推断 {inferredSquares.Count} 格 · " +
               $"{latestObservationAt.ToLocalTime():HH:mm:ss}";
     }
 
@@ -4420,6 +4729,7 @@ public partial class MainWindow : Window
         latestObservedPieceScores = new Dictionary<int, Dictionary<char, double>>();
         latestObservedUncertainSquares = Array.Empty<int>();
         latestObservationAt = DateTime.MinValue;
+        latestRecognitionMode = "无有效识别";
     }
 
     private void ResetObservationContinuity()
@@ -4427,9 +4737,10 @@ public partial class MainWindow : Window
         pendingBoard = null;
         pendingCount = 0;
         newGameOpeningCandidateFrames = 0;
+        pendingNewGameOpeningMissingSquare = null;
         automaticRecoveryUnresolvedFrames = 0;
         captureVisualConfirmationFrames = 0;
-        forceFullBoardScan = true;
+        expeditePolling = true;
         ClearLatestObservation();
         UpdateRecognitionSummary();
         SetPollingIntervalForSide();
@@ -4595,7 +4906,7 @@ public partial class MainWindow : Window
 
     private void SetPollingIntervalForSide()
     {
-        var interval = automaticRecoveryPending || forceFullBoardScan ||
+        var interval = automaticRecoveryPending || expeditePolling ||
                        pendingCount is > 0 and < RequiredStableFrames
             ? PendingPollingIntervalMilliseconds
             : sideToMove == -1
@@ -4625,6 +4936,8 @@ public partial class MainWindow : Window
         pendingBoard = null;
         pendingCount = 0;
         newGameOpeningCandidateFrames = 0;
+        pendingNewGameOpeningMissingSquare = null;
+        rejectedOpeningCandidateSignature = null;
         newGameAwaitingPosition = false;
         timer.Interval = TimeSpan.FromMilliseconds(BasePollingIntervalMilliseconds);
         ClearManualConfirmation();
@@ -4640,9 +4953,9 @@ public partial class MainWindow : Window
         terminalBoard = null;
         terminalSideToMove = 0;
         positionRecoveryDiagnostic = null;
-        forceFullBoardScan = false;
-        lastPieceIdentityVerificationAt = DateTime.MinValue;
+        expeditePolling = false;
         manuallyConfirmedPositionIsRuleInvalid = false;
+        inferredNewGameOpeningSquare = null;
         manualCorrectionCount = 0;
         manualCorrectionActive = false;
         resumeMonitoringAfterManualCorrection = false;
@@ -4854,7 +5167,7 @@ public partial class MainWindow : Window
         currentHint = null;
         hintOverlay.Clear();
         allowResync = false;
-        forceFullBoardScan = false;
+        expeditePolling = false;
         BoardCanvas.IsHitTestVisible = true;
         suppressHint = !isRuleValid || sideToMove != OurSide;
         PieceCountText.Text = $"{position.Count(piece => piece != '\0')} 枚棋子 · 手动确认";
@@ -4979,7 +5292,7 @@ public partial class MainWindow : Window
             calibrated = (char[])trustedBoard.Clone();
             calibratedSideToMove = trustedSideToMove;
             usedLatestObservation = false;
-            positionRecoveryDiagnostic = "检测到吃子目标仍缺少清晰视觉证据，等待全盘复扫";
+            positionRecoveryDiagnostic = "检测到吃子目标仍缺少清晰视觉证据，等待增量识别确认";
         }
 
         automaticRecoveryPending = XiangqiEngine.IsValidPosition(calibrated);
@@ -4987,7 +5300,7 @@ public partial class MainWindow : Window
         captureVisualConfirmationFrames = 0;
         if (automaticRecoveryPending)
         {
-            forceFullBoardScan = true;
+            expeditePolling = true;
             timer.Interval = TimeSpan.FromMilliseconds(PendingPollingIntervalMilliseconds);
         }
         InvalidateAnalysis();
@@ -5044,7 +5357,7 @@ public partial class MainWindow : Window
             MoveText.Text = "等待自动同步";
             SetStatus(WithSaveWarning(
                 usedLatestObservation
-                    ? "已按最近观测推断当前局面；正在执行全盘复核，确认新画面前不提供可能过期的走法。"
+                    ? "已按最近观测推断当前局面；正在基于可信局面检查变化格，确认新画面前不提供可能过期的走法。"
                     : "正在把当前棋盘与上次校正逐格比较，并按合法走法自动推断；此期间保留校正基准，不会把旧局面覆盖为当前结果。",
                 saveWarning), timer.IsEnabled);
             return;
@@ -5131,7 +5444,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        forceFullBoardScan = true;
+        expeditePolling = true;
         correctionBoard = (char[])board.Clone();
         BoardCanvas.IsHitTestVisible = true;
         InvalidateAnalysis();
@@ -5162,7 +5475,7 @@ public partial class MainWindow : Window
         }
 
         if (currentScanWasIncremental)
-            forceFullBoardScan = true;
+            expeditePolling = true;
         var trustedBoard = (char[])manuallyConfirmedBoard.Clone();
         inferredSquares.Clear();
         var observedOccupancy = latestObservedOccupancy ??
@@ -5194,7 +5507,7 @@ public partial class MainWindow : Window
         if (XiangqiEngine.IsValidPosition(trustedBoard) && !manualEdits.Any(value => value))
         {
             BeginAutomaticRecovery();
-            forceFullBoardScan = true;
+            expeditePolling = true;
             lastBoard = (char[])trustedBoard.Clone();
             correctionBoard = (char[])trustedBoard.Clone();
             pendingBoard = null;
@@ -5235,7 +5548,7 @@ public partial class MainWindow : Window
         if (manuallyConfirmedBoard is null)
             return;
 
-        forceFullBoardScan = true;
+        expeditePolling = true;
         var trustedBoard = (char[])manuallyConfirmedBoard.Clone();
         lastBoard = (char[])trustedBoard.Clone();
         if (!automaticRecoveryPending && !manualEdits.Any(value => value) &&
@@ -5340,7 +5653,7 @@ public partial class MainWindow : Window
         var fallbackDetail = positionRecoveryDiagnostic is null
             ? string.Empty
             : $"（{positionRecoveryDiagnostic}）";
-        SetStatus($"当前画面无法从已校正局面唯一还原{fallbackDetail}；未变化格保留可信棋子，仅预览变化格候选，并标出 {conflictSquares.Count} 个变化/待核对格。程序将继续全盘复核；可逐格修正，或确认候选确实正确后点击“完成校正”作为新基准。",
+        SetStatus($"当前画面无法从已校正局面唯一还原{fallbackDetail}；未变化格保留可信棋子，仅预览变化格候选，并标出 {conflictSquares.Count} 个变化/待核对格。程序将继续基于可信局面增量识别；可逐格修正，或确认候选确实正确后点击“完成校正”作为新基准。",
             true);
     }
 
@@ -5554,8 +5867,12 @@ public partial class MainWindow : Window
 
     internal static bool CanAutoConfirmInitialBoard(
         char[] board,
-        IReadOnlyCollection<int> uncertainSquares) =>
-        uncertainSquares.Count == 0 && XiangqiEngine.IsValidPosition(board);
+        IReadOnlyCollection<int> uncertainSquares,
+        bool isExactStandardOpening) =>
+        isExactStandardOpening &&
+        uncertainSquares.Count == 0 &&
+        XiangqiEngine.IsValidPosition(board) &&
+        board.AsSpan().SequenceEqual(XiangqiEngine.StartingPosition());
 
     private string PieceLabel(char piece)
     {

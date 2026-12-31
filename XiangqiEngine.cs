@@ -427,7 +427,8 @@ internal sealed class XiangqiEngine
         int timeLimitMilliseconds = 2200,
         IReadOnlySet<ChessMove>? excludedRootMoves = null,
         IReadOnlyList<XiangqiPositionHistoryEntry>? positionHistory = null,
-        int? maximumDepth = null)
+        int? maximumDepth = null,
+        Action<XiangqiAnalysisResult>? progress = null)
     {
         if (position.Length != 90 || side is not (1 or -1))
             throw new ArgumentException("Invalid Xiangqi position.");
@@ -506,6 +507,7 @@ internal sealed class XiangqiEngine
             bestScore = currentScore;
             if (context.Table.Count < 100_000)
                 context.Table[hash] = new TableEntry(depth, currentScore, Bound.Exact, best);
+            progress?.Invoke(new XiangqiAnalysisResult(best, bestScore));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
