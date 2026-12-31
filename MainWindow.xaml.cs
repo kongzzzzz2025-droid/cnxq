@@ -1560,9 +1560,11 @@ public partial class MainWindow : Window
                 !manualEdits.Any(value => value) &&
                 HasPreviousGameState(startingPosition) &&
                 OpeningPositionDetector.IsPotentialOpeningLineOccupancy(result.OccupiedSquares) &&
-                !baselineSnapshot.SequenceEqual(result.Board);
+                (!baselineSnapshot.SequenceEqual(result.Board) ||
+                 !result.SideOrientationIsReliable);
             var followsTrustedEarlyGameLine = baselineSnapshot is { } trustedBaseline &&
                 isPotentialOpeningLine &&
+                result.SideOrientationIsReliable &&
                 OpeningPositionDetector.IsLegalContinuation(
                     trustedBaseline, result.Board, baselineSideToMove);
             if (!isPotentialOpeningLine || followsTrustedEarlyGameLine)
@@ -1575,13 +1577,18 @@ public partial class MainWindow : Window
             char[]? cachedOpeningCandidateBoard = null;
             var cachedOpeningCandidateSideToMove = 0;
             var openingCandidateIdentityVerified = baselineSnapshot is null;
-            if (isPotentialOpeningLine && !followsTrustedEarlyGameLine)
+            if (ShouldReclassifyPotentialOpeningLine(
+                    isPotentialOpeningLine,
+                    result.SideOrientationIsReliable,
+                    followsTrustedEarlyGameLine))
             {
                 openingCandidateSignature = CreateOpeningCandidateSignature(result);
-                if (string.Equals(
-                        openingCandidateSignature,
-                        verifiedOpeningCandidateSignature,
-                        StringComparison.Ordinal))
+                if (CanReuseOpeningCandidateIdentity(
+                        result.SideOrientationIsReliable,
+                        string.Equals(
+                            openingCandidateSignature,
+                            verifiedOpeningCandidateSignature,
+                            StringComparison.Ordinal)))
                 {
                     cachedOpeningCandidateBoard = verifiedOpeningCandidateBoard is null
                         ? null
@@ -1589,7 +1596,8 @@ public partial class MainWindow : Window
                     cachedOpeningCandidateSideToMove = verifiedOpeningCandidateSideToMove;
                     openingCandidateIdentityVerified = true;
                 }
-                else if (!string.Equals(
+                else if (!result.SideOrientationIsReliable ||
+                         !string.Equals(
                              openingCandidateSignature,
                              rejectedOpeningCandidateSignature,
                              StringComparison.Ordinal))
@@ -2960,6 +2968,18 @@ public partial class MainWindow : Window
                !OpeningPositionDetector.MatchesExactOpeningOccupancy(
                    trustedBoard.Select(piece => piece != '\0').ToArray());
     }
+
+    internal static bool ShouldReclassifyPotentialOpeningLine(
+        bool isPotentialOpeningLine,
+        bool sideOrientationIsReliable,
+        bool followsTrustedEarlyGameLine) =>
+        isPotentialOpeningLine &&
+        (!sideOrientationIsReliable || !followsTrustedEarlyGameLine);
+
+    internal static bool CanReuseOpeningCandidateIdentity(
+        bool sideOrientationIsReliable,
+        bool candidateSignatureMatchesVerified) =>
+        sideOrientationIsReliable && candidateSignatureMatchesVerified;
 
     internal bool TryUseTrustedOrientationAfterAmbiguousResync(
         bool orientationIsReliable,

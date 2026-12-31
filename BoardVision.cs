@@ -206,11 +206,11 @@ internal sealed class BoardVision
         }
 
         var warmArea = FindColorArea(warmRows, warmColumns, image.PixelWidth, image.PixelHeight);
-        if (warmArea is Rect area && area.Width / area.Height is >= 0.62 and <= 1.2)
+        if (warmArea is Rect area)
             return area;
         var neutralArea = FindColorArea(neutralRows, neutralColumns, image.PixelWidth, image.PixelHeight);
         if (neutralArea is Rect grayArea && grayArea.Width < image.PixelWidth * 0.92 &&
-            grayArea.Height < image.PixelHeight * 0.98 && grayArea.Width / grayArea.Height is >= 0.62 and <= 1.2)
+            grayArea.Height < image.PixelHeight * 0.98)
             return grayArea;
 
         if (FindGridBounds(image, pixels) is Rect detectedGrid)
@@ -246,8 +246,6 @@ internal sealed class BoardVision
         if (rows is null || columns is null) return null;
         var pitchX = (columns.Value.End - columns.Value.Start) / 8.0;
         var pitchY = (rows.Value.End - rows.Value.Start) / 9.0;
-        if (pitchX / pitchY is < 0.62 or > 1.55) return null;
-
         const double margin = 0.36;
         var left = columns.Value.Start - margin * pitchX;
         var top = rows.Value.Start - margin * pitchY;
@@ -1979,9 +1977,6 @@ internal sealed class BoardVision
         (double Start, double End)? columns)
     {
         if (rows is null || columns is null) return null;
-        var pitchX = (columns.Value.End - columns.Value.Start) / 8.0;
-        var pitchY = (rows.Value.End - rows.Value.Start) / 9.0;
-        if (pitchX / pitchY is < 0.62 or > 1.55) return null;
         return new Rect(
             columns.Value.Start,
             rows.Value.Start,
@@ -2405,14 +2400,17 @@ internal sealed class BoardVision
 
     private static Rect? FindColorArea(int[] rows, int[] columns, int imageWidth, int imageHeight)
     {
-        var left = Array.FindIndex(columns, count => count > imageHeight * 0.42);
-        var right = Array.FindLastIndex(columns, count => count > imageHeight * 0.42);
-        var top = Array.FindIndex(rows, count => count > imageWidth * 0.42);
-        var bottom = Array.FindLastIndex(rows, count => count > imageWidth * 0.42);
+        var left = Array.FindIndex(columns, count => count > imageHeight * 0.12);
+        var right = Array.FindLastIndex(columns, count => count > imageHeight * 0.12);
+        var top = Array.FindIndex(rows, count => count > imageWidth * 0.12);
+        var bottom = Array.FindLastIndex(rows, count => count > imageWidth * 0.12);
         if (left < 0 || right <= left || top < 0 || bottom <= top)
             return null;
         var area = new Rect(left, top, right - left + 1, bottom - top + 1);
-        return area.Width > 180 && area.Height > 220 ? area : null;
+        return area.Width >= Math.Max(24, imageWidth * 0.08) &&
+               area.Height >= Math.Max(24, imageHeight * 0.08)
+            ? area
+            : null;
     }
 
     private char MatchGlyph(

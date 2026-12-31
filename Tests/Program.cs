@@ -35,6 +35,14 @@ internal static class Program
 
         InitializeTestDataDirectories();
 
+        if (args.Length > 0 && args[0] == "--board-orientation-tests")
+        {
+            TestOpeningLineOrientationConflictReclassification();
+            AssertAnisotropicGridGeometry();
+            Console.WriteLine("Board orientation and opening recovery tests passed.");
+            return;
+        }
+
         if (args.Length > 0 && args[0] == "--new-game-opening-tests")
         {
             TestEngine();
@@ -167,6 +175,7 @@ internal static class Program
         TestWindowSelectionStartsMonitoringBeforeStatus();
         TestPausedMonitoringFeedback();
         TestBottomSideColorInference();
+        TestOpeningLineOrientationConflictReclassification();
         TestProvisionalBoardOrientation();
         TestUnreliableOrientationPreservesTrustedBoard();
         TestTrustedOrientationFallbackDuringResync();
@@ -5792,6 +5801,41 @@ internal static class Program
                 "A strong standalone direction signal was discarded despite having no contradictory evidence.");
     }
 
+    private static void TestOpeningLineOrientationConflictReclassification()
+    {
+        var startingPosition = XiangqiEngine.StartingPosition();
+        var openingLine = (char[])startingPosition.Clone();
+        openingLine[22] = openingLine[19];
+        openingLine[19] = '\0';
+        var occupiedSquares = openingLine.Select(piece => piece != '\0').ToArray();
+        if (!OpeningPositionDetector.IsPotentialOpeningLineOccupancy(occupiedSquares) ||
+            !OpeningPositionDetector.IsLegalContinuation(
+                startingPosition, openingLine, expectedFirstSide: -1) ||
+            !MainWindow.ShouldReclassifyPotentialOpeningLine(
+                isPotentialOpeningLine: true,
+                sideOrientationIsReliable: false,
+                followsTrustedEarlyGameLine: true) ||
+            MainWindow.ShouldReclassifyPotentialOpeningLine(
+                isPotentialOpeningLine: true,
+                sideOrientationIsReliable: true,
+                followsTrustedEarlyGameLine: true) ||
+            MainWindow.ShouldReclassifyPotentialOpeningLine(
+                isPotentialOpeningLine: false,
+                sideOrientationIsReliable: false,
+                followsTrustedEarlyGameLine: false) ||
+            MainWindow.CanReuseOpeningCandidateIdentity(
+                sideOrientationIsReliable: false,
+                candidateSignatureMatchesVerified: true) ||
+            !MainWindow.CanReuseOpeningCandidateIdentity(
+                sideOrientationIsReliable: true,
+                candidateSignatureMatchesVerified: true) ||
+            MainWindow.CanReuseOpeningCandidateIdentity(
+                sideOrientationIsReliable: true,
+                candidateSignatureMatchesVerified: false))
+            throw new InvalidOperationException(
+                "An orientation-conflicted opening line skipped fresh recognition or reused an orientation-unreliable cached result.");
+    }
+
     private static void TestProvisionalBoardOrientation()
     {
         var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-provisional-orientation-{Guid.NewGuid():N}");
@@ -8099,6 +8143,32 @@ internal static class Program
         AssertVision(emptyHighlightedSquare, false, cursorMarkerAt: 6,
             boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
             scenario: "white move marker on an empty square");
+        var reversedOpeningMove = (char[])opening.Clone();
+        reversedOpeningMove[22] = reversedOpeningMove[19];
+        reversedOpeningMove[19] = '\0';
+        AssertVision(reversedOpeningMove, true, width: 700, height: 770,
+            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
+            scenario: "first opening move after the board changes orientation",
+            cursorMarkerAt: 19, bottomSideIsBlackOverride: false,
+            allowOrientationInference: true,
+            imageObserver: image =>
+            {
+                _ = new BoardVision().Read(
+                    image, out _, out _, out _, out _, out _, out var staleBottomIsBlack,
+                    out _, out var staleOrientationIsReliable,
+                    bottomSideIsBlackOverride: false);
+                var refreshedBoard = new BoardVision().Read(
+                    image, out _, out _, out _, out _, out _, out var refreshedBottomIsBlack,
+                    out _, out var refreshedOrientationIsReliable,
+                    allowOrientationInference: true);
+                if (staleBottomIsBlack ||
+                    staleOrientationIsReliable ||
+                    !refreshedBottomIsBlack ||
+                    !refreshedOrientationIsReliable ||
+                    !refreshedBoard.SequenceEqual(reversedOpeningMove))
+                    throw new InvalidOperationException(
+                        "Fresh opening-line recognition did not resolve a stale orientation conflict after a first move.");
+            });
         AssertAnisotropicGridGeometry();
         var ending = new char[90];
         ending[4] = 'k';
@@ -8142,7 +8212,10 @@ internal static class Program
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, string>? uncertaintyReasonObserver = null,
         IPieceGlyphRecognizer? glyphRecognizer = null,
-        Action<char[]>? recognizedBoardObserver = null)
+        Action<char[]>? recognizedBoardObserver = null,
+        bool? bottomSideIsBlackOverride = null,
+        bool allowOrientationInference = false,
+        Action<BitmapSource>? imageObserver = null)
     {
         var visible = expected;
         BitmapSource SampleFor(char piece)
@@ -8249,6 +8322,7 @@ internal static class Program
 
         var image = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         image.Render(visual);
+        imageObserver?.Invoke(image);
         if (BoardVision.FindBoardArea(image) is not Rect foundArea ||
             Math.Abs(foundArea.Width - width) > width * 0.08 ||
             Math.Abs(foundArea.Height - height) > height * 0.08)
@@ -8265,6 +8339,8 @@ internal static class Program
             image, out _, out var grid, out var uncertainPieces, out var uncertainSquares,
             out var detectedOccupancy, out var detectedBottomSideIsBlack,
             out _, out _, glyphMaskObserver: glyphMaskObserver,
+            bottomSideIsBlackOverride: bottomSideIsBlackOverride,
+            allowOrientationInference: allowOrientationInference,
             uncertaintyReasonObserver: ObserveUncertainty);
         recognizedBoardObserver?.Invoke((char[])detectedBoard.Clone());
         if (detectedBottomSideIsBlack != bottomIsBlack)
@@ -8528,34 +8604,61 @@ internal static class Program
 
     private static void AssertAnisotropicGridGeometry()
     {
-        const int width = 1020;
-        const int height = 900;
-        const double margin = 0.55;
-        var pitchX = (width - 1.0) / (8 + 2 * margin);
-        var pitchY = (height - 1.0) / (9 + 2 * margin);
-        var visual = new DrawingVisual();
-        using (var context = visual.RenderOpen())
+        AssertGeometry(1920, 1080, 600, 290, 700, 500, "landscape");
+        AssertGeometry(900, 1800, 270, 200, 360, 1400, "portrait");
+
+        static void AssertGeometry(
+            int windowWidth,
+            int windowHeight,
+            int boardLeft,
+            int boardTop,
+            int boardWidth,
+            int boardHeight,
+            string orientation)
         {
-            context.DrawRectangle(new SolidColorBrush(Color.FromRgb(231, 210, 170)), null,
-                new Rect(0, 0, width, height));
-            var pen = new Pen(new SolidColorBrush(Color.FromRgb(70, 50, 30)), 2);
-            for (var col = 0; col < 9; col++)
+            const double margin = 0.55;
+            var pitchX = (boardWidth - 1.0) / (8 + 2 * margin);
+            var pitchY = (boardHeight - 1.0) / (9 + 2 * margin);
+            var visual = new DrawingVisual();
+            using (var context = visual.RenderOpen())
             {
-                var x = margin * pitchX + col * pitchX;
-                context.DrawLine(pen, new Point(x, margin * pitchY), new Point(x, height - 1 - margin * pitchY));
+                context.DrawRectangle(new SolidColorBrush(Color.FromRgb(25, 38, 51)), null,
+                    new Rect(0, 0, windowWidth, windowHeight));
+                context.DrawRectangle(new SolidColorBrush(Color.FromRgb(231, 210, 170)), null,
+                    new Rect(boardLeft, boardTop, boardWidth, boardHeight));
+                var pen = new Pen(new SolidColorBrush(Color.FromRgb(70, 50, 30)), 2);
+                for (var col = 0; col < 9; col++)
+                {
+                    var x = boardLeft + margin * pitchX + col * pitchX;
+                    context.DrawLine(pen, new Point(x, boardTop + margin * pitchY),
+                        new Point(x, boardTop + boardHeight - 1 - margin * pitchY));
+                }
+                for (var row = 0; row < 10; row++)
+                {
+                    var y = boardTop + margin * pitchY + row * pitchY;
+                    context.DrawLine(pen, new Point(boardLeft + margin * pitchX, y),
+                        new Point(boardLeft + boardWidth - 1 - margin * pitchX, y));
+                }
             }
-            for (var row = 0; row < 10; row++)
-            {
-                var y = margin * pitchY + row * pitchY;
-                context.DrawLine(pen, new Point(margin * pitchX, y), new Point(width - 1 - margin * pitchX, y));
-            }
+            var image = new RenderTargetBitmap(
+                windowWidth, windowHeight, 96, 96, PixelFormats.Pbgra32);
+            image.Render(visual);
+            if (BoardVision.FindBoardArea(image) is not Rect area ||
+                Math.Abs(area.Left - boardLeft) > 3 ||
+                Math.Abs(area.Top - boardTop) > 3 ||
+                Math.Abs(area.Width - boardWidth) > 3 ||
+                Math.Abs(area.Height - boardHeight) > 3)
+                throw new InvalidOperationException(
+                    $"Automatic board bounds did not adapt to the {orientation} layout: {area}.");
+            var boardImage = new CroppedBitmap(
+                image,
+                new Int32Rect(boardLeft, boardTop, boardWidth, boardHeight));
+            _ = new BoardVision().Read(boardImage, out _, out var grid, out _, out _, out _, out _);
+            AssertGrid(grid, margin * pitchX, margin * pitchY,
+                boardWidth - 1 - 2 * margin * pitchX,
+                boardHeight - 1 - 2 * margin * pitchY,
+                $"{orientation} anisotropic grid");
         }
-        var image = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
-        image.Render(visual);
-        _ = new BoardVision().Read(image, out _, out var grid, out _, out _, out _, out _);
-        AssertGrid(grid, margin * pitchX, margin * pitchY,
-            width - 1 - 2 * margin * pitchX, height - 1 - 2 * margin * pitchY,
-            "anisotropic grid");
     }
 
     private sealed class FixedResponseHandler(byte[] payload) : HttpMessageHandler
