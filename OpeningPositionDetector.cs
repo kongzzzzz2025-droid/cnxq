@@ -72,12 +72,14 @@ internal static class OpeningPositionDetector
         IReadOnlySet<int>? uncertainSquares,
         IReadOnlyDictionary<int, Dictionary<char, double>>? pieceScores,
         out char[] resolvedBoard,
-        out int sideToMove)
+        out int sideToMove,
+        int initialSideToMove = 1)
     {
         resolvedBoard = Array.Empty<char>();
         sideToMove = 0;
         if (observedBoard.Length != 90 ||
             occupiedSquares.Length != 90 ||
+            initialSideToMove is not (1 or -1) ||
             !IsPotentialOpeningLineOccupancy(occupiedSquares))
             return false;
 
@@ -86,12 +88,14 @@ internal static class OpeningPositionDetector
         var searchNodes = 0;
         var searchLimitReached = false;
         var exactIdentityCandidateFound = false;
+        var minimumCandidatePly = int.MaxValue;
         var visitedDepth = new Dictionary<string, int>();
         var candidates = new Dictionary<string, (char[] Board, int SideToMove, double Score, bool HasVisualScore)>();
 
         void Search(char[] position, int side, int ply)
         {
-            if (searchLimitReached || exactIdentityCandidateFound || ply > MaximumOpeningRecoveryPlies)
+            if (searchLimitReached || exactIdentityCandidateFound ||
+                ply > MaximumOpeningRecoveryPlies || ply > minimumCandidatePly)
                 return;
             if (++searchNodes > searchLimit)
             {
@@ -102,14 +106,14 @@ internal static class OpeningPositionDetector
                 (MaximumOpeningRecoveryPlies - ply) * 2)
                 return;
 
-            AddCandidate(position, side);
+            AddCandidate(position, side, ply);
             if ((uncertainSquares is null || uncertainSquares.Count == 0) &&
                 candidates.Count > 0)
             {
                 exactIdentityCandidateFound = true;
                 return;
             }
-            if (ply == MaximumOpeningRecoveryPlies)
+            if (ply == MaximumOpeningRecoveryPlies || ply >= minimumCandidatePly)
                 return;
 
             foreach (var move in XiangqiEngine.LegalMoves(position, side))
@@ -129,11 +133,21 @@ internal static class OpeningPositionDetector
             }
         }
 
-        void AddCandidate(char[] candidate, int nextSide)
+        void AddCandidate(char[] candidate, int nextSide, int ply)
         {
             if (HasOccupancyMismatch(candidate, occupiedSquares) ||
                 HasReliablePieceMismatch(candidate, observedBoard, occupiedSquares, uncertainSquares))
                 return;
+
+            if (ply < minimumCandidatePly)
+            {
+                candidates.Clear();
+                minimumCandidatePly = ply;
+            }
+            else if (ply > minimumCandidatePly)
+            {
+                return;
+            }
 
             var score = 0.0;
             var hasVisualScore = true;
@@ -154,7 +168,7 @@ internal static class OpeningPositionDetector
             candidates[stateKey] = ((char[])candidate.Clone(), nextSide, score, hasVisualScore);
         }
 
-        Search(opening, 1, 0);
+        Search(opening, initialSideToMove, 0);
         if (searchLimitReached)
             return false;
         if (candidates.Count == 1)

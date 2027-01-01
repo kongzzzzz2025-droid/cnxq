@@ -915,7 +915,33 @@ internal sealed class BoardVision
             }
         }
 
-        if (!canConfirmExactOpeningFromLayout)
+        var openingPositionResolvedByRules = false;
+        if (!incremental && openingLikeLayout && usePieceCountConstraints &&
+            sideOrientationIsReliable &&
+            OpeningPositionDetector.TryResolveOpeningPosition(
+                board,
+                occupiedByDisc,
+                unresolvedSquares,
+                pieceScores,
+                out var resolvedOpeningPosition,
+                out _,
+                bottomSideIsBlack ? -1 : 1))
+        {
+            board = resolvedOpeningPosition;
+            unresolvedSquares.Clear();
+            classificationUncertaintyReasons.Clear();
+            foreach (var square in Enumerable.Range(0, board.Length))
+            {
+                if (board[square] == '\0')
+                    continue;
+                var resolvedScore = new Dictionary<char, double> { [board[square]] = 0.0 };
+                pieceScores[square] = resolvedScore;
+                visualPieceScores[square] = new Dictionary<char, double>(resolvedScore);
+            }
+            openingPositionResolvedByRules = true;
+        }
+
+        if (!canConfirmExactOpeningFromLayout && !openingPositionResolvedByRules)
         {
             foreach (var square in maskQualityIssues.Keys)
             {

@@ -187,6 +187,7 @@ internal static class Program
             TestAnalysisStatusPresentation,
             TestManualCorrectionUndoAndCommit,
             TestCompleteCorrectionClarifiesUnknownTurn,
+            TestManualCorrectionAlwaysRestartsMonitoring,
             TestManualCorrectionCyclesWithoutDropdown,
             TestShortcutPieceCorrectionActions,
             TestRuleViolationMarkers,
@@ -4846,6 +4847,16 @@ internal static class Program
             typeof(MainWindow).GetField("sideToMove", flags)!.SetValue(window, 0);
             typeof(MainWindow).GetField("newGameAwaitingPosition", flags)!.SetValue(window, true);
             typeof(MainWindow).GetField("allowResync", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetField("latestObservedBoard", flags)!.SetValue(
+                window, ApplyMove(board, XiangqiEngine.LegalMoves(board, 1)[0]));
+            typeof(MainWindow).GetField("latestObservedOccupancy", flags)!.SetValue(
+                window, board.Select(piece => piece != '\0').ToArray());
+            typeof(MainWindow).GetField("verifiedOpeningCandidateSignature", flags)!
+                .SetValue(window, "stale-candidate");
+            typeof(MainWindow).GetField("verifiedOpeningCandidateBoard", flags)!
+                .SetValue(window, (char[])board.Clone());
+            ((HashSet<int>)typeof(MainWindow).GetField("inferredSquares", flags)!
+                .GetValue(window)!).Add(0);
 
             typeof(MainWindow).GetMethod("CompleteCorrection_Click", flags)!.Invoke(
                 window, new object[] { window, new System.Windows.RoutedEventArgs() });
@@ -4862,15 +4873,62 @@ internal static class Program
                 (int)typeof(MainWindow).GetField("sideToMove", flags)!.GetValue(window)! != 0 ||
                 (bool)typeof(MainWindow).GetField("newGameAwaitingPosition", flags)!.GetValue(window)! ||
                 (bool)shouldAllowOrientationInference.Invoke(window, null)! ||
-                store.Load() is null)
+                store.Load() is null ||
+                typeof(MainWindow).GetField("latestObservedBoard", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("latestObservedOccupancy", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("verifiedOpeningCandidateSignature", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("verifiedOpeningCandidateBoard", flags)!.GetValue(window) is not null ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)!)
                 throw new InvalidOperationException(
-                    "A manually confirmed board retained new-game orientation inference or was reported as an unresolved recognition error.");
+                    "Manual confirmation retained stale observations/candidates instead of forcing a fresh scan.");
+
+            var move = XiangqiEngine.LegalMoves(board, 1)[0];
+            var afterMove = ApplyMove(board, move);
+            typeof(MainWindow).GetMethod("ApplyPositionChange", flags)!.Invoke(
+                window, new object?[] { board, afterMove, null });
+            if (!((char[])typeof(MainWindow).GetField("lastBoard", flags)!.GetValue(window)!)
+                    .SequenceEqual(afterMove) ||
+                (int)typeof(MainWindow).GetField("sideToMove", flags)!.GetValue(window)! != -1 ||
+                ((HashSet<int>)typeof(MainWindow).GetField("correctionConflictSquares", flags)!
+                    .GetValue(window)!).Count != 0 ||
+                window.MoveText.Text != "等待对方行棋")
+                throw new InvalidOperationException(
+                    "The next unique legal move after an unknown-turn correction was not synchronized automatically.");
         }
         finally
         {
             window.Close();
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void TestManualCorrectionAlwaysRestartsMonitoring()
+    {
+        var window = new MainWindow();
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var timer = (System.Windows.Threading.DispatcherTimer)typeof(MainWindow)
+            .GetField("timer", flags)!.GetValue(window)!;
+        try
+        {
+            typeof(MainWindow).GetField("selectedWindow", flags)!.SetValue(window, new IntPtr(1));
+            typeof(MainWindow).GetField("manualPaused", flags)!.SetValue(window, false);
+            timer.Stop();
+            typeof(MainWindow).GetMethod("FinishManualCorrection", flags)!.Invoke(window, null);
+            if (!timer.IsEnabled)
+                throw new InvalidOperationException(
+                    "Completing manual correction failed to restart monitoring when it was not manually paused.");
+
+            timer.Stop();
+            typeof(MainWindow).GetField("manualPaused", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetMethod("FinishManualCorrection", flags)!.Invoke(window, null);
+            if (timer.IsEnabled)
+                throw new InvalidOperationException(
+                    "Completing manual correction restarted monitoring despite an explicit manual pause.");
+        }
+        finally
+        {
+            window.Close();
         }
     }
 
@@ -6156,6 +6214,52 @@ internal static class Program
                         $"A legal opening position at ply {expectedPly} was not flagged for bounded restart validation.");
             }
 
+            var topSideOpeningMove = XiangqiEngine.LegalMoves(opening, -1)[0];
+            var topSideOpeningLine = ApplyMove(opening, topSideOpeningMove);
+            if (!OpeningPositionDetector.TryResolveOpeningPosition(
+                    topSideOpeningLine,
+                    topSideOpeningLine.Select(piece => piece != '\0').ToArray(),
+                    new HashSet<int>(),
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out var resolvedTopSideOpening,
+                    out var topSideOpeningToMove,
+                    initialSideToMove: -1) ||
+                !resolvedTopSideOpening.SequenceEqual(topSideOpeningLine) ||
+                topSideOpeningToMove != 1)
+                throw new InvalidOperationException(
+                    "A legal opening move by the top side was not restored from the correct first side.");
+
+            var noisyTopSideOpening = (char[])topSideOpeningLine.Clone();
+            var noisyOpeningSquares = noisyTopSideOpening
+                .Select((piece, square) => (piece, square))
+                .Where(entry => entry.piece != '\0')
+                .Take(24)
+                .Select(entry => entry.square)
+                .ToHashSet();
+            foreach (var square in noisyOpeningSquares)
+            {
+                var piece = noisyTopSideOpening[square];
+                noisyTopSideOpening[square] = piece switch
+                {
+                    'R' => 'H',
+                    'r' => 'h',
+                    _ when char.IsUpper(piece) => 'R',
+                    _ => 'r'
+                };
+            }
+            if (!OpeningPositionDetector.TryResolveOpeningPosition(
+                    noisyTopSideOpening,
+                    topSideOpeningLine.Select(piece => piece != '\0').ToArray(),
+                    noisyOpeningSquares,
+                    new Dictionary<int, Dictionary<char, double>>(),
+                    out var resolvedNoisyOpening,
+                    out var noisyOpeningSideToMove,
+                    initialSideToMove: -1) ||
+                !resolvedNoisyOpening.SequenceEqual(topSideOpeningLine) ||
+                noisyOpeningSideToMove != 1)
+                throw new InvalidOperationException(
+                    "A near-opening position with 24 uncertain identities was not recovered from legal opening history.");
+
             var cannonOpeningLine = (char[])opening.Clone();
             var redCannonSquare = Array.FindIndex(cannonOpeningLine, piece => piece == 'C');
             var redCannonMove = XiangqiEngine.LegalMoves(cannonOpeningLine, 1)
@@ -6346,10 +6450,36 @@ internal static class Program
         {
             typeof(MainWindow).GetField("selectedWindow", flags)!.SetValue(window, new IntPtr(1));
             typeof(MainWindow).GetField("manualPaused", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetField("bottomIsBlack", flags)!.SetValue(window, true);
+            typeof(MainWindow).GetField("sideToMove", flags)!.SetValue(window, -1);
+            typeof(MainWindow).GetField("boardArea", flags)!.SetValue(window, new Rect(10, 20, 300, 400));
+            typeof(MainWindow).GetField("screenGridArea", flags)!.SetValue(window, new Rect(20, 30, 200, 300));
             typeof(MainWindow).GetField("lastBoard", flags)!.SetValue(
+                window, XiangqiEngine.StartingPosition());
+            typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(
+                window, XiangqiEngine.StartingPosition());
+            typeof(MainWindow).GetField("correctionBoard", flags)!.SetValue(
                 window, XiangqiEngine.StartingPosition());
             typeof(MainWindow).GetField("latestObservedBoard", flags)!.SetValue(
                 window, XiangqiEngine.StartingPosition());
+            typeof(MainWindow).GetField("latestObservedOccupancy", flags)!.SetValue(
+                window, XiangqiEngine.StartingPosition().Select(piece => piece != '\0').ToArray());
+            typeof(MainWindow).GetField("latestObservedUncertainSquares", flags)!.SetValue(
+                window, new[] { 0, 1 });
+            typeof(MainWindow).GetField("latestObservedPieceScores", flags)!.SetValue(
+                window, new Dictionary<int, Dictionary<char, double>> { [0] = new() { ['r'] = 0 } });
+            typeof(MainWindow).GetField("newGameOpeningCandidateFrames", flags)!.SetValue(window, 2);
+            typeof(MainWindow).GetField("rejectedOpeningCandidateSignature", flags)!
+                .SetValue(window, "old-game-candidate");
+            typeof(MainWindow).GetField("verifiedOpeningCandidateSignature", flags)!
+                .SetValue(window, "old-game-candidate");
+            typeof(MainWindow).GetField("verifiedOpeningCandidateBoard", flags)!
+                .SetValue(window, XiangqiEngine.StartingPosition());
+            typeof(MainWindow).GetField("terminalBoard", flags)!.SetValue(
+                window, XiangqiEngine.StartingPosition());
+            typeof(MainWindow).GetField("inferredNewGameOpeningSquare", flags)!.SetValue(window, 54);
+            ((HashSet<int>)typeof(MainWindow).GetField("inferredSquares", flags)!
+                .GetValue(window)!).Add(54);
             ((bool[])typeof(MainWindow).GetField("manualEdits", flags)!.GetValue(window)!)[12] = true;
 
             typeof(MainWindow).GetMethod("StartNewGame", flags)!.Invoke(window, null);
@@ -6359,6 +6489,25 @@ internal static class Program
                 typeof(MainWindow).GetField("trustedPositionNodes", flags)!.GetValue(window) is not System.Collections.ICollection history ||
                 history.Count != 0 ||
                 ((bool[])typeof(MainWindow).GetField("manualEdits", flags)!.GetValue(window)!).Any(value => value) ||
+                typeof(MainWindow).GetField("bottomIsBlack", flags)!.GetValue(window) is not false ||
+                (int)typeof(MainWindow).GetField("sideToMove", flags)!.GetValue(window)! != 0 ||
+                typeof(MainWindow).GetField("boardArea", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("screenGridArea", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("pendingBoard", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("correctionBoard", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("latestObservedOccupancy", flags)!.GetValue(window) is not null ||
+                ((int[])typeof(MainWindow).GetField("latestObservedUncertainSquares", flags)!
+                    .GetValue(window)!).Length != 0 ||
+                ((Dictionary<int, Dictionary<char, double>>)typeof(MainWindow)
+                    .GetField("latestObservedPieceScores", flags)!.GetValue(window)!).Count != 0 ||
+                (int)typeof(MainWindow).GetField("newGameOpeningCandidateFrames", flags)!.GetValue(window)! != 0 ||
+                typeof(MainWindow).GetField("rejectedOpeningCandidateSignature", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("verifiedOpeningCandidateSignature", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("verifiedOpeningCandidateBoard", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("terminalBoard", flags)!.GetValue(window) is not null ||
+                typeof(MainWindow).GetField("inferredNewGameOpeningSquare", flags)!.GetValue(window) is not null ||
+                ((HashSet<int>)typeof(MainWindow).GetField("inferredSquares", flags)!
+                    .GetValue(window)!).Count != 0 ||
                 !(bool)typeof(MainWindow).GetField("newGameAwaitingPosition", flags)!.GetValue(window)! ||
                 store.Load() is not null)
                 throw new InvalidOperationException(
@@ -7675,7 +7824,7 @@ internal static class Program
             windowType.GetField("correctionBoard", flags)!.SetValue(window, invalidBoard);
             ((HashSet<int>)windowType.GetField("inferredSquares", flags)!.GetValue(window)!).Add(85);
             windowType.GetMethod("SaveConfirmedBoard", flags)!.Invoke(
-                window, new object?[] { true, null });
+                window, new object?[] { true, null, true });
             loaded = store.Load()
                 ?? throw new InvalidOperationException("Rule-invalid force-completed board was not persisted.");
             if (PositionRecordStore.DecodeBoard(loaded.Board)[85] != '\0' ||
@@ -7974,6 +8123,53 @@ internal static class Program
             throw new InvalidOperationException(
                 "The glyph-mask observer did not capture a non-empty 20x20 mask for every opening piece.");
         AssertVision(opening, true);
+        var topRedOpeningMove = new ChessMove(33, 42);
+        var topRedOpeningSide = MainWindow.GetOpeningSideToMove(bottomSideIsBlack: true);
+        if (!XiangqiEngine.LegalMoves(opening, topRedOpeningSide).Contains(topRedOpeningMove))
+            throw new InvalidOperationException("The near-opening orientation regression move is not legal.");
+        var nearOpeningWithBlackAtBottom = ApplyMove(opening, topRedOpeningMove);
+        BitmapSource? nearOpeningImage = null;
+        AssertVision(nearOpeningWithBlackAtBottom, bottomIsBlack: true,
+            width: 751, height: 819,
+            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
+            scenario: "near-opening red move rechecks a stale opposite orientation",
+            useGameSamples: true,
+            bottomSideIsBlackOverride: false,
+            allowOrientationInference: true,
+            imageObserver: image => nearOpeningImage = image);
+        if (nearOpeningImage is null)
+            throw new InvalidOperationException("The near-opening recognition image was not captured.");
+        var nearOpeningObservation = new BoardVision().Read(
+            nearOpeningImage,
+            out _,
+            out _,
+            out _,
+            out var nearOpeningUncertainSquares,
+            out var nearOpeningOccupancy,
+            out var inferredBottomIsBlack,
+            out var nearOpeningScores,
+            out _,
+            bottomSideIsBlackOverride: false,
+            allowOrientationInference: true);
+        if (!inferredBottomIsBlack)
+            throw new InvalidOperationException(
+                "The near-opening scan kept the stale red-at-bottom orientation.");
+        var nearOpeningUncertain = nearOpeningUncertainSquares.ToHashSet();
+        for (var square = 0; square < 90; square++)
+            if ((nearOpeningObservation[square] != '\0') != nearOpeningOccupancy[square])
+                nearOpeningUncertain.Add(square);
+        if (!OpeningPositionDetector.TryResolveOpeningPosition(
+                nearOpeningObservation,
+                nearOpeningOccupancy,
+                nearOpeningUncertain,
+                nearOpeningScores,
+                out var recoveredNearOpening,
+                out var recoveredNearOpeningSide,
+                initialSideToMove: topRedOpeningSide) ||
+            !recoveredNearOpening.SequenceEqual(nearOpeningWithBlackAtBottom) ||
+            recoveredNearOpeningSide != -topRedOpeningSide)
+            throw new InvalidOperationException(
+                "A one-ply red opening move at the top was not recovered with black at the bottom.");
         var partialOpening = (char[])opening.Clone();
         var missedOpeningSquares = new[] { 0, 1, 2, 6, 7, 8 };
         foreach (var square in missedOpeningSquares)

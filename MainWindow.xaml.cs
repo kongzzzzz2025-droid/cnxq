@@ -1008,6 +1008,8 @@ public partial class MainWindow : Window
         var awaitingNewGamePosition = newGameAwaitingPosition;
         ResetGameTrackingState(clearBoardRegion: true);
         newGameAwaitingPosition = awaitingNewGamePosition;
+        if (awaitingNewGamePosition)
+            sideToMove = 0;
         MoveText.Text = "扫描中…";
         PieceCountText.Text = "正在读取窗口";
         lastAutoScan = DateTime.MinValue;
@@ -1765,7 +1767,8 @@ public partial class MainWindow : Window
                     OpeningPositionDetector.TryResolveOpeningPosition(
                         board, result.OccupiedSquares, uncertainSquares,
                         result.PieceScores,
-                        out var resolvedOpeningLine, out var resolvedOpeningSide))
+                        out var resolvedOpeningLine, out var resolvedOpeningSide,
+                        GetOpeningSideToMove(result.BottomSideIsBlack)))
                 {
                     openingLine = resolvedOpeningLine;
                     openingLineSide = resolvedOpeningSide;
@@ -4841,7 +4844,8 @@ public partial class MainWindow : Window
     private void FinishManualCorrection()
     {
         ClearManualCorrectionUndoHistory();
-        var shouldResumeMonitoring = resumeMonitoringAfterManualCorrection && !manualPaused;
+        var shouldResumeMonitoring =
+            selectedWindow != IntPtr.Zero && !manualPaused && terminalBoard is null;
         manualCorrectionActive = false;
         resumeMonitoringAfterManualCorrection = false;
         shortcutInteractionOwnsManualCorrection = false;
@@ -4854,6 +4858,7 @@ public partial class MainWindow : Window
             allowResync = true;
             return;
         }
+        minimizedPaused = false;
         timer.Start();
     }
 
@@ -4916,14 +4921,24 @@ public partial class MainWindow : Window
     {
         pendingBoard = null;
         pendingCount = 0;
-        newGameOpeningCandidateFrames = 0;
-        pendingNewGameOpeningMissingSquare = null;
+        ResetOpeningCandidateState();
         automaticRecoveryUnresolvedFrames = 0;
         captureVisualConfirmationFrames = 0;
         expeditePolling = true;
         ClearLatestObservation();
         UpdateRecognitionSummary();
         SetPollingIntervalForSide();
+    }
+
+    private void ResetOpeningCandidateState()
+    {
+        newGameOpeningCandidateFrames = 0;
+        pendingNewGameOpeningMissingSquare = null;
+        rejectedOpeningCandidateSignature = null;
+        verifiedOpeningCandidateSignature = null;
+        verifiedOpeningCandidateBoard = null;
+        verifiedOpeningCandidateSideToMove = 0;
+        inferredNewGameOpeningSquare = null;
     }
 
     private string? RecordTrustedPositionNode(
@@ -5115,12 +5130,7 @@ public partial class MainWindow : Window
         correctionBoard = null;
         pendingBoard = null;
         pendingCount = 0;
-        newGameOpeningCandidateFrames = 0;
-        pendingNewGameOpeningMissingSquare = null;
-        rejectedOpeningCandidateSignature = null;
-        verifiedOpeningCandidateSignature = null;
-        verifiedOpeningCandidateBoard = null;
-        verifiedOpeningCandidateSideToMove = 0;
+        ResetOpeningCandidateState();
         newGameAwaitingPosition = false;
         timer.Interval = TimeSpan.FromMilliseconds(BasePollingIntervalMilliseconds);
         ClearManualConfirmation();
@@ -5213,6 +5223,7 @@ public partial class MainWindow : Window
 
         ResetGameTrackingState(clearBoardRegion: true);
         newGameAwaitingPosition = true;
+        sideToMove = 0;
         boardScanDiagnostics.Write(
             "new-game-reset",
             $"windowSelected={selectedWindow != IntPtr.Zero} areaCleared={boardArea is null} timerEnabled={timer.IsEnabled}");
@@ -5290,11 +5301,12 @@ public partial class MainWindow : Window
     }
 
     private void CompleteCorrection_Click(object sender, RoutedEventArgs e) =>
-        SaveConfirmedBoard(allowRuleInvalid: true);
+        SaveConfirmedBoard(allowRuleInvalid: true, allowUnresolvedSquares: true);
 
     private void SaveConfirmedBoard(
         bool allowRuleInvalid,
-        int? sideToMoveAfterConfirmation = null)
+        int? sideToMoveAfterConfirmation = null,
+        bool allowUnresolvedSquares = false)
     {
         var position = correctionBoard ?? lastBoard;
         if (position is null)
@@ -5304,7 +5316,7 @@ public partial class MainWindow : Window
         }
         var unresolvedSquares = new HashSet<int>(inferredSquares);
         unresolvedSquares.UnionWith(correctionConflictSquares);
-        if (unresolvedSquares.Count > 0 && !allowRuleInvalid)
+        if (unresolvedSquares.Count > 0 && !allowUnresolvedSquares)
         {
             SetStatus($"仍有 {unresolvedSquares.Count} 格待校正；逐格修正后再确认棋盘。", true);
             return;
@@ -5351,7 +5363,8 @@ public partial class MainWindow : Window
         currentHint = null;
         hintOverlay.Clear();
         allowResync = false;
-        expeditePolling = false;
+        positionRecoveryDiagnostic = null;
+        ResetObservationContinuity();
         BoardCanvas.IsHitTestVisible = true;
         suppressHint = !isRuleValid || sideToMove != OurSide;
         PieceCountText.Text = $"{position.Count(piece => piece != '\0')} 枚棋子 · 手动确认";
