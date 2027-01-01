@@ -241,8 +241,30 @@ try {
             $updaterChanged = $true
         }
     }
-    if ($updaterChanged -and -not $PublishInstaller) {
-        throw 'The update helper changed. Build and publish a full installer for this release.'
+    $updaterSourceUnchanged = $false
+    if ($updaterChanged -and -not $PublishInstaller -and
+        $previousTag -match '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+        $repositoryRoot = Split-Path -Parent $PSScriptRoot
+        & git -C $repositoryRoot diff --quiet $previousTag HEAD -- 'release/Updater/'
+        $sourceDiffExitCode = $LASTEXITCODE
+        if ($sourceDiffExitCode -gt 1) {
+            throw "Could not compare update-helper source against $previousTag."
+        }
+        if ($sourceDiffExitCode -eq 0) {
+            $updaterWorktree = @(
+                & git -C $repositoryRoot status --porcelain --untracked-files=all -- 'release/Updater/'
+            )
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Could not verify the update-helper worktree state.'
+            }
+            $updaterSourceUnchanged = $updaterWorktree.Count -eq 0
+        }
+    }
+    if ($updaterChanged -and -not $PublishInstaller -and -not $updaterSourceUnchanged) {
+        throw 'The update helper source changed. Build and publish a full installer for this release.'
+    }
+    if ($updaterChanged -and $updaterSourceUnchanged) {
+        Write-Output 'Update-helper sources are unchanged; leaving the installed helper untouched in this delta.'
     }
     if (-not (Test-Path -LiteralPath $legacyUpdateManifestPath -PathType Leaf)) {
         if (-not (Test-Path -LiteralPath $deltaManifestPath -PathType Leaf)) {
