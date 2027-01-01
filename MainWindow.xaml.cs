@@ -178,6 +178,7 @@ public partial class MainWindow : Window
     private bool currentScanWasIncremental;
     private bool manualPaused;
     private bool minimizedPaused;
+    private bool targetWindowWasForeground;
     private bool allowResync;
     private bool bottomIsBlack;
     private bool calibrationComparisonPending;
@@ -1315,10 +1316,23 @@ public partial class MainWindow : Window
             return;
         }
 
+        HandleTargetForegroundChanged(ScreenTools.IsForegroundWindow(handle));
         if (minimizedPaused && !manualPaused)
             ResumeFromMinimizedGameWindow();
         else if (!manualPaused && currentHint is not null && sideToMove == OurSide)
             EnsureHintAnimation();
+    }
+
+    private void HandleTargetForegroundChanged(bool isForeground)
+    {
+        if (isForeground && !targetWindowWasForeground && !manualPaused)
+        {
+            expeditePolling = true;
+            if (boardArea is null)
+                lastAutoScan = DateTime.MinValue;
+            SetPollingIntervalForSide();
+        }
+        targetWindowWasForeground = isForeground;
     }
 
     private void PauseForMinimizedGameWindow()
@@ -1327,6 +1341,7 @@ public partial class MainWindow : Window
             return;
 
         minimizedPaused = true;
+        targetWindowWasForeground = false;
         ResetObservationContinuity();
         timer.Stop();
         InvalidateAnalysis();
@@ -2472,6 +2487,7 @@ public partial class MainWindow : Window
         BitmapSource? fullClientArea = null;
         if (autoLocate)
         {
+            var foregroundCapture = ScreenTools.IsForegroundWindow(handle);
             fullClientArea = ScreenTools.CaptureClientArea(
                 handle, ignoredWindow: hintOverlayHandle,
                 beforeVisibleCapture: hideHintForVisibleCapture,
@@ -2481,7 +2497,7 @@ public partial class MainWindow : Window
             captureDiagnostic(
                 $"board-area-first result={(detected.HasValue ? "found" : "none")} " +
                 $"image={fullClientArea.PixelWidth}x{fullClientArea.PixelHeight}");
-            if (detected is null && tryVisibleCapture)
+            if (detected is null && tryVisibleCapture && !foregroundCapture)
             {
                 fullClientArea = ScreenTools.CaptureVisibleClientArea(
                     handle, hintOverlayHandle, beforeVisibleCapture: hideHintForVisibleCapture,
@@ -3034,12 +3050,16 @@ public partial class MainWindow : Window
         BoardCanvas.IsHitTestVisible = true;
         if (conflicts.Count == 0)
         {
+            latestObservationAt = DateTime.UtcNow;
+            latestRecognitionMode = "可信校正占位匹配";
+            UpdateRecognitionSummary();
             RenderBoard(trustedBoard, inferredSquares);
             PieceCountText.Text =
                 $"{trustedBoard.Count(piece => piece != '\0')} 枚棋子 · 占位与校正一致";
-            SetStatus(
-                "棋盘与已确认校正完全一致，识别正确；颜色方向证据暂弱，但占位未变（0 处变化），继续沿用可信局面与推荐。",
-                true);
+            if (sideToMove == 0)
+                SetStatus(
+                    "棋盘占位与已确认校正完全一致；颜色方向证据暂弱，但没有棋盘变化，继续沿用可信局面。请确认轮到方后继续。",
+                    true);
             return;
         }
 
@@ -5039,6 +5059,7 @@ public partial class MainWindow : Window
         expeditePolling = false;
         manuallyConfirmedPositionIsRuleInvalid = false;
         inferredNewGameOpeningSquare = null;
+        targetWindowWasForeground = false;
         manualCorrectionCount = 0;
         manualCorrectionActive = false;
         resumeMonitoringAfterManualCorrection = false;

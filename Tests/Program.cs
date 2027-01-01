@@ -15,6 +15,8 @@ using System.Windows.Media.Imaging;
 internal static class Program
 {
     private static readonly Dictionary<(char Piece, bool IsRed), BitmapSource> PieceSampleCache = new();
+    private static readonly bool LogVisionTimings =
+        Environment.GetEnvironmentVariable("CHINA_CHESS_VISION_TIMINGS") == "1";
     private static string TestTemporaryDirectoryRoot =>
         Path.Combine(AppContext.BaseDirectory, "test-temp");
 
@@ -35,6 +37,13 @@ internal static class Program
 
         InitializeTestDataDirectories();
 
+        if (args.Length > 0 && args[0] == "--midgame-piece-samples")
+        {
+            TestMidgamePieceSamples();
+            Console.WriteLine("Midgame piece-sample recognition test passed.");
+            return;
+        }
+
         if (args.Length > 0 && args[0] == "--board-orientation-tests")
         {
             TestOpeningLineOrientationConflictReclassification();
@@ -44,10 +53,28 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == "--foreground-scan-tests")
+        {
+            TestClientAreaCoordinates();
+            TestResumeAfterMinimizeUsesIncrementalFastPolling();
+            TestForegroundReturnAcceleratesPolling();
+            Console.WriteLine("Foreground capture and resume tests passed.");
+            return;
+        }
+
+        if (args.Length > 0 && args[0] == "--vision-recognition-tests")
+        {
+            TestMpOpeningSamples();
+            TestVision();
+            Console.WriteLine("Board recognition regression tests passed.");
+            return;
+        }
+
         if (args.Length > 0 && args[0] == "--new-game-opening-tests")
         {
             TestEngine();
             TestBottomSideColorInference();
+            TestMpOpeningSamples();
             TestResumeAfterMinimizeUsesIncrementalFastPolling();
             TestNewGameOpeningDetection();
             TestNewGameReset();
@@ -165,6 +192,7 @@ internal static class Program
             TestShortcutEmptySquareInteractions,
             TestShortcutInteractionPausesMonitoring,
             TestResumeAfterMinimizeUsesIncrementalFastPolling,
+            TestForegroundReturnAcceleratesPolling,
             TestTerminalStateKeepsNextGameMonitoring,
             TestMainWindowResourceCleanup,
             TestBoardScanDiagnosticsAreBounded,
@@ -1456,6 +1484,16 @@ internal static class Program
             Math.Abs(restored.Width - selectedArea.Width) > 0.001 ||
             Math.Abs(restored.Height - selectedArea.Height) > 0.001)
             throw new InvalidOperationException("Client-relative selection did not map back to physical screen coordinates.");
+
+        var captureRegion = ScreenTools.GetClientCaptureRectangle(1280, 900, relative);
+        if (captureRegion != new System.Drawing.Rectangle(200, 150, 640, 450) ||
+            ScreenTools.GetClientCaptureRectangle(1280, 900, null) !=
+            new System.Drawing.Rectangle(0, 0, 1280, 900) ||
+            ScreenTools.GetClientCaptureRectangle(
+                1280, 900, new Rect(0.9, 0.9, 0.5, 0.5)) !=
+            new System.Drawing.Rectangle(1152, 810, 128, 90))
+            throw new InvalidOperationException(
+                "Visible game capture did not restrict pixels to the calibrated client region.");
 
         var samples = ScreenTools.GetObscurationSamplePoints(selectedArea);
         if (samples.Length != 49 ||
@@ -5433,6 +5471,50 @@ internal static class Program
         }
     }
 
+    private static void TestForegroundReturnAcceleratesPolling()
+    {
+        var window = new MainWindow();
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var timer = (System.Windows.Threading.DispatcherTimer)typeof(MainWindow)
+            .GetField("timer", flags)!.GetValue(window)!;
+        var handleForegroundChanged = typeof(MainWindow).GetMethod(
+            "HandleTargetForegroundChanged", flags)!;
+        var area = new Rect(10, 20, 300, 320);
+        try
+        {
+            timer.Stop();
+            timer.Interval = TimeSpan.FromMilliseconds(250);
+            typeof(MainWindow).GetField("boardArea", flags)!.SetValue(window, area);
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, false);
+            handleForegroundChanged.Invoke(window, new object[] { true });
+            if (timer.Interval != TimeSpan.FromMilliseconds(100) ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)! ||
+                !Equals(typeof(MainWindow).GetField("boardArea", flags)!.GetValue(window), area))
+                throw new InvalidOperationException(
+                    "Returning to the game foreground did not accelerate recognition while retaining calibration.");
+
+            typeof(MainWindow).GetField("expeditePolling", flags)!.SetValue(window, false);
+            timer.Interval = TimeSpan.FromMilliseconds(250);
+            handleForegroundChanged.Invoke(window, new object[] { true });
+            if (timer.Interval != TimeSpan.FromMilliseconds(250) ||
+                (bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)!)
+                throw new InvalidOperationException(
+                    "An unchanged foreground state repeatedly restarted accelerated polling.");
+
+            handleForegroundChanged.Invoke(window, new object[] { false });
+            handleForegroundChanged.Invoke(window, new object[] { true });
+            if (timer.Interval != TimeSpan.FromMilliseconds(100) ||
+                !(bool)typeof(MainWindow).GetField("expeditePolling", flags)!.GetValue(window)!)
+                throw new InvalidOperationException(
+                    "A later foreground return did not trigger accelerated polling again.");
+        }
+        finally
+        {
+            timer.Stop();
+            window.Close();
+        }
+    }
+
     private static void TestTerminalStateKeepsNextGameMonitoring()
     {
         var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-terminal-{Guid.NewGuid():N}");
@@ -5919,20 +6001,23 @@ internal static class Program
             typeof(MainWindow).GetField("sideToMove", flags)!.SetValue(window, 1);
             typeof(MainWindow).GetField("currentHint", flags)!.SetValue(window, hint);
             typeof(MainWindow).GetField("suppressHint", flags)!.SetValue(window, false);
+            var analysisStatus = "已识别轮到己方，正在分析局面并刷新推荐…";
+            status.Text = analysisStatus;
             typeof(MainWindow).GetField("latestObservedBoard", flags)!.SetValue(
                 window, (char[])trustedBoard.Clone());
             typeof(MainWindow).GetField("latestObservationAt", flags)!.SetValue(window, DateTime.UtcNow);
 
             showUncertainBoard.Invoke(window, new object?[] { trustedBoard, occupied });
+            var recognitionSummary = window.FindName("RecognitionSummaryText") as System.Windows.Controls.TextBlock;
             if (!window.PieceCountText.Text.Contains("占位与校正一致", StringComparison.Ordinal) ||
-                !status.Text.Contains("识别正确", StringComparison.Ordinal) ||
-                !status.Text.Contains("颜色方向证据暂弱", StringComparison.Ordinal) ||
-                !status.Text.Contains("0 处变化", StringComparison.Ordinal) ||
-                !status.Text.Contains("继续沿用可信局面", StringComparison.Ordinal) ||
+                status.Text != analysisStatus ||
+                recognitionSummary is null ||
+                !recognitionSummary.Text.Contains("可信校正占位匹配", StringComparison.Ordinal) ||
+                recognitionSummary.Text.Contains("无有效识别", StringComparison.Ordinal) ||
                 typeof(MainWindow).GetField("currentHint", flags)!.GetValue(window) is not ChessMove retainedHint ||
                 retainedHint != hint ||
                 typeof(MainWindow).GetField("latestObservedBoard", flags)!.GetValue(window) is not null ||
-                (DateTime)typeof(MainWindow).GetField("latestObservationAt", flags)!.GetValue(window)! != DateTime.MinValue)
+                (DateTime)typeof(MainWindow).GetField("latestObservationAt", flags)!.GetValue(window)! == DateTime.MinValue)
                 throw new InvalidOperationException(
                     "Uncertain color evidence with unchanged occupancy discarded the trusted position or stale-observation guard.");
 
@@ -7821,6 +7906,16 @@ internal static class Program
         }
     }
 
+    private static void TestMidgamePieceSamples()
+    {
+        var photographedPosition = ParsePosition(
+            "r.eakae.r/........./hc....h../p.p.p.p.p/........./P.c....../....P.P.P/..C.C..../........./RHEAKAEHR");
+        AssertVision(photographedPosition, false, width: 751, height: 819,
+            boardBackground: Color.FromRgb(224, 179, 116), traditionalGlyphs: true,
+            scenario: "midgame piece samples", useGameSamples: true,
+            exactSquares: new[] { 45, 58, 60, 62, 65, 67, 82, 85, 88 });
+    }
+
     private static void TestVision()
     {
         var blank = new RenderTargetBitmap(1280, 1100, 96, 96, PixelFormats.Pbgra32);
@@ -8237,6 +8332,7 @@ internal static class Program
         bool allowOrientationInference = false,
         Action<BitmapSource>? imageObserver = null)
     {
+        using var timing = LogVisionTimings ? new VisionTestTiming(scenario) : null;
         var visible = expected;
         BitmapSource SampleFor(char piece)
         {
@@ -8506,6 +8602,18 @@ internal static class Program
         {
             var mismatches = Enumerable.Range(0, 90).Where(i => recognized[i] != expected[i]);
             throw new InvalidOperationException($"Vision recognized {count}/{expectedCount} pieces. Grid: {recognizedGrid}; mismatches: {string.Join(",", mismatches.Select(i => $"{i}={expected[i]}/{recognized[i]}"))}");
+        }
+    }
+
+    private sealed class VisionTestTiming(string scenario) : IDisposable
+    {
+        private readonly Stopwatch stopwatch = Stopwatch.StartNew();
+
+        public void Dispose()
+        {
+            stopwatch.Stop();
+            Console.WriteLine($"Vision scenario '{scenario}': {stopwatch.Elapsed.TotalMilliseconds:F0} ms");
+            Console.Out.Flush();
         }
     }
 

@@ -405,9 +405,10 @@ internal sealed class BoardVision
             var rim = rimBySquare[square];
             var centerX = (int)Math.Round(x + rim.CenterOffsetX);
             var centerY = (int)Math.Round(y + rim.CenterOffsetY);
-            centerEvidenceBySquare[square] = CollectForegroundPixels(
-                pixels, image.PixelWidth, image.PixelHeight, centerX, centerY,
-                Math.Max(5, minPitch * 0.30), minPitch * 0.035);
+            if (centerX != x || centerY != y)
+                centerEvidenceBySquare[square] = CollectForegroundPixels(
+                    pixels, image.PixelWidth, image.PixelHeight, centerX, centerY,
+                    Math.Max(5, minPitch * 0.30), minPitch * 0.035);
             if (!HasForeground(centerEvidenceBySquare[square], minRedPixels, minBlackPixels))
             {
                 foregroundBySquare[square] = EmptyForeground;
@@ -2139,38 +2140,58 @@ internal sealed class BoardVision
                 AddFlowEdge(graph, typeStart + type - 1, sink, PieceLimits[type], 0);
 
             var flow = 0;
+            var potentials = new double[graph.Length];
             for (var unit = 0; unit < remainingSquares.Length; unit++)
             {
                 var distances = Enumerable.Repeat(double.PositiveInfinity, graph.Length).ToArray();
                 var previousNodes = Enumerable.Repeat(-1, graph.Length).ToArray();
                 var previousEdges = Enumerable.Repeat(-1, graph.Length).ToArray();
                 distances[source] = 0;
-                for (var pass = 0; pass < graph.Length - 1; pass++)
+                var pendingNodes = new PriorityQueue<int, double>();
+                pendingNodes.Enqueue(source, 0);
+                while (pendingNodes.TryDequeue(out var from, out var queuedDistance))
                 {
-                    var changed = false;
-                    for (var from = 0; from < graph.Length; from++)
+                    if (queuedDistance > distances[from])
+                        continue;
+
+                    for (var edgeIndex = 0; edgeIndex < graph[from].Count; edgeIndex++)
                     {
-                        if (double.IsPositiveInfinity(distances[from])) continue;
-                        for (var edgeIndex = 0; edgeIndex < graph[from].Count; edgeIndex++)
-                        {
-                            var edge = graph[from][edgeIndex];
-                            var distance = distances[from] + edge.Cost;
-                            if (edge.Capacity == 0 || distance >= distances[edge.To]) continue;
-                            distances[edge.To] = distance;
-                            previousNodes[edge.To] = from;
-                            previousEdges[edge.To] = edgeIndex;
-                            changed = true;
-                        }
+                        var edge = graph[from][edgeIndex];
+                        if (edge.Capacity == 0)
+                            continue;
+
+                        var reducedCost = edge.Cost + potentials[from] - potentials[edge.To];
+                        if (reducedCost < -1e-9)
+                            throw new InvalidOperationException(
+                                "Piece assignment produced a negative reduced edge cost.");
+                        reducedCost = Math.Max(0, reducedCost);
+                        var distance = queuedDistance + reducedCost;
+                        if (distance >= distances[edge.To])
+                            continue;
+
+                        distances[edge.To] = distance;
+                        previousNodes[edge.To] = from;
+                        previousEdges[edge.To] = edgeIndex;
+                        pendingNodes.Enqueue(edge.To, distance);
                     }
-                    if (!changed) break;
                 }
                 if (previousNodes[sink] < 0) break;
-                for (var node = sink; node != source; node = previousNodes[node])
+
+                for (var node = 0; node < graph.Length; node++)
+                    if (!double.IsPositiveInfinity(distances[node]))
+                        potentials[node] += distances[node];
+
+                var pathLength = 0;
+                for (var node = sink; node != source;)
                 {
+                    if (++pathLength >= graph.Length)
+                        throw new InvalidOperationException(
+                            "Piece assignment produced a cyclic augmenting path.");
                     var from = previousNodes[node];
                     var edge = graph[from][previousEdges[node]];
                     edge.Capacity--;
                     graph[node][edge.ReverseIndex].Capacity++;
+                    node = from;
                 }
                 flow++;
             }

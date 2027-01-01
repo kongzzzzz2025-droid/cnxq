@@ -35,6 +35,8 @@ internal static class ScreenTools
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr handle);
     [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr handle);
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(NativePoint point);
@@ -144,6 +146,36 @@ internal static class ScreenTools
 
     public static bool IsMinimized(IntPtr handle) => IsIconic(handle);
 
+    public static bool IsForegroundWindow(IntPtr handle)
+    {
+        var foregroundWindow = GetForegroundWindow();
+        if (foregroundWindow == IntPtr.Zero)
+            return false;
+
+        var targetRoot = GetAncestor(handle, 2);
+        if (targetRoot == IntPtr.Zero)
+            targetRoot = handle;
+        var foregroundRoot = GetAncestor(foregroundWindow, 2);
+        if (foregroundRoot == IntPtr.Zero)
+            foregroundRoot = foregroundWindow;
+        return foregroundRoot == targetRoot;
+    }
+
+    internal static System.Drawing.Rectangle GetClientCaptureRectangle(
+        int width, int height, Rect? relativeArea)
+    {
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "Capture dimensions must be positive.");
+        if (relativeArea is not Rect area)
+            return new System.Drawing.Rectangle(0, 0, width, height);
+
+        var left = Math.Clamp((int)Math.Round(area.Left * width), 0, width - 1);
+        var top = Math.Clamp((int)Math.Round(area.Top * height), 0, height - 1);
+        var captureWidth = Math.Clamp((int)Math.Round(area.Width * width), 1, width - left);
+        var captureHeight = Math.Clamp((int)Math.Round(area.Height * height), 1, height - top);
+        return new System.Drawing.Rectangle(left, top, captureWidth, captureHeight);
+    }
+
     public static bool IsObscured(IntPtr handle) => IsObscured(handle, null, IntPtr.Zero);
 
     internal static bool IsObscured(
@@ -247,6 +279,42 @@ internal static class ScreenTools
         if (relativeArea.HasValue && IsObscured(handle, relativeArea, ignoredWindow))
             throw new WindowObscuredException(
                 "目标棋盘区域被其他窗口遮挡；已保留可信局面并暂停更新，移开遮挡后会自动继续。");
+
+        if (IsForegroundWindow(handle))
+        {
+            var captureRegion = GetClientCaptureRectangle(
+                (int)bounds.Width, (int)bounds.Height, relativeArea);
+            using var visibleBitmap = new System.Drawing.Bitmap(
+                captureRegion.Width,
+                captureRegion.Height,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var graphics = System.Drawing.Graphics.FromImage(visibleBitmap))
+            {
+                try
+                {
+                    beforeVisibleCapture?.Invoke();
+                    captureDiagnostic?.Invoke("foreground-copy-start");
+                    graphics.CopyFromScreen(
+                        (int)bounds.Left + captureRegion.X,
+                        (int)bounds.Top + captureRegion.Y,
+                        0,
+                        0,
+                        new System.Drawing.Size(captureRegion.Width, captureRegion.Height));
+                    captureDiagnostic?.Invoke("foreground-copy-complete");
+                }
+                finally
+                {
+                    if (beforeVisibleCapture is not null)
+                        afterVisibleCapture?.Invoke();
+                }
+            }
+
+            if ((!allowPartialWindowObscuration || relativeArea.HasValue) &&
+                IsObscured(handle, relativeArea, ignoredWindow))
+                throw new WindowObscuredException(
+                    "目标游戏窗口在截图期间被遮挡，已丢弃截图以避免错误识别。");
+            return ToBitmapSource(visibleBitmap);
+        }
 
         using var bitmap = new System.Drawing.Bitmap(
             (int)bounds.Width, (int)bounds.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
