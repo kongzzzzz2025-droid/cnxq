@@ -7,7 +7,7 @@ on:
         description: Three-part release version
         required: true
         type: string
-        default: 1.0.57
+        default: 1.0.73
       release_notes:
         description: Release notes shown by the updater
         required: true
@@ -39,7 +39,7 @@ jobs:
       - name: Set up .NET
         uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
 
       - name: Test and package
         shell: pwsh

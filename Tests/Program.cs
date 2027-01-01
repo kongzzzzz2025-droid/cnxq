@@ -94,28 +94,6 @@ internal static class Program
             return;
         }
 
-        if (args.Length > 0 && args[0] == "--live-installer-download")
-        {
-            using var client = new HttpClient();
-            var manifestJson = client.GetByteArrayAsync(UpdateService.ManifestUrl).GetAwaiter().GetResult();
-            var manifest = UpdateService.ParseManifest(manifestJson);
-            var directory = Path.Combine(TestTemporaryDirectoryRoot, $"china-chess-live-update-{Guid.NewGuid():N}");
-            try
-            {
-                var installerPath = new UpdateService()
-                    .DownloadInstallerAsync(manifest, directory).GetAwaiter().GetResult();
-                Console.WriteLine(
-                    $"Live installer download passed: v{manifest.Version}, SHA-256 verified.");
-                File.Delete(installerPath);
-            }
-            finally
-            {
-                if (Directory.Exists(directory))
-                    Directory.Delete(directory, recursive: true);
-            }
-            return;
-        }
-
         if (args.Length == 3 && args[0] == "--export-glyph-masks")
         {
             ExportGlyphMasks(args[1], args[2]);
@@ -203,6 +181,7 @@ internal static class Program
             TestInvalidRecommendationIsReported,
             TestAnalysisProgressStopsOnUnreliableBoard,
             TestNewGameOpeningDetection,
+            TestInitialPositionAwaitingConfirmationResetsStability,
             TestNewGameReset,
             TestWindowSelectionStartsMonitoringBeforeStatus,
             TestPausedMonitoringFeedback,
@@ -2818,11 +2797,10 @@ internal static class Program
 
     private static void TestUpdateManifestValidation()
     {
-        if (UpdateService.ManifestUrl !=
-            "https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.0.53/latest.json" ||
-            UpdateService.IncrementalManifestUrl !=
+        if (UpdateService.IncrementalManifestUrl !=
             "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json")
-            throw new InvalidOperationException("The update manifest URL does not match the published download location.");
+            throw new InvalidOperationException(
+                "The incremental manifest URL does not match the stable GitHub Releases endpoint.");
         const string validJson =
             "{\"version\":\"1.2.3\",\"installerUrl\":\"https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.2.3/ChinaChessAssistant-1.2.3-Setup.exe\"," +
             "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"," +
@@ -6428,6 +6406,42 @@ internal static class Program
                 window.CalibrationStatusText.Text != "新局候选")
                 throw new InvalidOperationException(
                     "A pending opening-line recovery did not display consistent new-game state.");
+        }
+        finally
+        {
+            window.Close();
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void TestInitialPositionAwaitingConfirmationResetsStability()
+    {
+        var directory = Path.Combine(
+            TestTemporaryDirectoryRoot, $"china-chess-initial-confirmation-{Guid.NewGuid():N}");
+        var window = new MainWindow(
+            new PositionRecordStore(Path.Combine(directory, "position.json")));
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        try
+        {
+            var stalePendingBoard = XiangqiEngine.StartingPosition();
+            typeof(MainWindow).GetField("pendingBoard", flags)!.SetValue(window, stalePendingBoard);
+            typeof(MainWindow).GetField("pendingCount", flags)!.SetValue(window, 2);
+
+            var candidate = (char[])stalePendingBoard.Clone();
+            candidate[1] = '\0';
+            candidate[10] = 'h';
+            typeof(MainWindow).GetMethod("ShowInitialPositionAwaitingConfirmation", flags)!
+                .Invoke(window, new object[] { candidate });
+
+            if (typeof(MainWindow).GetField("pendingBoard", flags)!.GetValue(window) is not null ||
+                (int)typeof(MainWindow).GetField("pendingCount", flags)!.GetValue(window)! != 0 ||
+                !((char[])typeof(MainWindow).GetField("correctionBoard", flags)!.GetValue(window)!)
+                    .SequenceEqual(candidate) ||
+                window.MoveText.Text != "请核对局面" ||
+                window.CalibrationStatusText.Text != "识别待核对")
+                throw new InvalidOperationException(
+                    "Awaiting initial position confirmation retained stale stability or rendered incorrect state.");
         }
         finally
         {

@@ -167,8 +167,6 @@ internal sealed class UpdateService
 {
     private const string GitHubReleasePathPrefix =
         "/kongzzzzz2025-droid/cnxq/releases/";
-    internal const string ManifestUrl =
-        "https://github.com/kongzzzzz2025-droid/cnxq/releases/download/v1.0.53/latest.json";
     internal const string IncrementalManifestUrl =
         "https://github.com/kongzzzzz2025-droid/cnxq/releases/latest/download/updates-latest-delta.json";
     private const long MaximumManifestBytes = 4 * 1024 * 1024;

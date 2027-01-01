@@ -2273,21 +2273,7 @@ public partial class MainWindow : Window
                     !CanAutoConfirmInitialBoard(
                         board, inferredSquares, isExactStandardOpening))
                 {
-                    correctionBoard = (char[])board.Clone();
-                    pendingBoard = null;
-                    pendingCount = 0;
-                    BoardCanvas.IsHitTestVisible = true;
-                    suppressHint = true;
-                    InvalidateAnalysis();
-                    currentHint = null;
-                    hintOverlay.Clear();
-                    CalibrationStatusText.Text = "识别待核对";
-                    PieceCountText.Text =
-                        $"{board.Count(piece => piece != '\0')} 枚棋子 · 首次局面待确认";
-                    MoveText.Text = "请核对局面";
-                    SetStatus(
-                        "当前画面不是精确标准开局，且没有上次可信棋盘可验证连续走子；合法性不能证明识别正确。请核对棋盘并点击“完成校正”建立可信基准。",
-                        true);
+                    ShowInitialPositionAwaitingConfirmation(board);
                     return;
                 }
 
@@ -3161,7 +3147,10 @@ public partial class MainWindow : Window
         int requiredStableFrames = RequiredStableFrames)
     {
         if (pendingBoard is not null && pendingBoard.SequenceEqual(board))
-            pendingCount++;
+        {
+            if (pendingCount < requiredStableFrames)
+                pendingCount++;
+        }
         else
         {
             pendingBoard = (char[])board.Clone();
@@ -3171,6 +3160,26 @@ public partial class MainWindow : Window
         if (stable)
             SetPollingIntervalForSide();
         return stable;
+    }
+
+    private void ShowInitialPositionAwaitingConfirmation(char[] board)
+    {
+        correctionBoard = (char[])board.Clone();
+        pendingBoard = null;
+        pendingCount = 0;
+        BoardCanvas.IsHitTestVisible = true;
+        suppressHint = true;
+        InvalidateAnalysis();
+        currentHint = null;
+        hintOverlay.Clear();
+        CalibrationStatusText.Text = "识别待核对";
+        PieceCountText.Text =
+            $"{board.Count(piece => piece != '\0')} 枚棋子 · 首次局面待确认";
+        MoveText.Text = "请核对局面";
+        RenderBoard(board, inferredSquares);
+        SetStatus(
+            "当前画面不是精确标准开局，且没有上次可信棋盘可验证连续走子；合法性不能证明识别正确。请核对棋盘并点击“完成校正”建立可信基准。",
+            true);
     }
 
     internal static bool MatchesStartingOccupancy(bool[] occupiedSquares) =>
