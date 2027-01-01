@@ -1650,6 +1650,44 @@ public partial class MainWindow : Window
                 SetStatus("当前帧方向证据不足，已沿用最近可信方向继续识别。", true);
             }
 
+            char[]? orientationRecoveryObservedBoard = null;
+            if (!result.SideOrientationIsReliable &&
+                openingCandidateSignature is null &&
+                !manualEdits.Any(value => value) &&
+                trustedOrientationBoard is { Length: 90 } &&
+                bottomSideOverride is bool trustedBottomSideIsBlack &&
+                TryRecoverSingleMoveWithTrustedOrientation(
+                    trustedOrientationBoard,
+                    trustedBottomSideIsBlack,
+                    result.BottomSideIsBlack,
+                    recognizedBoard,
+                    result.OccupiedSquares,
+                    result.UncertainSquares.ToHashSet(),
+                    LatestTrustedPositionNode?.SideToMove ??
+                        (manuallyConfirmedBoard is null ? sideToMove : manuallyConfirmedSideToMove),
+                    result.PieceScores,
+                    out var recoveredBoard,
+                    out var recoveredMovingSide,
+                    out var recoveredMove))
+            {
+                orientationRecoveryObservedBoard = (char[])recognizedBoard.Clone();
+                recognizedBoard = recoveredBoard;
+                result = result with
+                {
+                    Board = recoveredBoard,
+                    PieceCount = recoveredBoard.Count(piece => piece != '\0'),
+                    UncertainSquares = Array.Empty<int>(),
+                    BottomSideIsBlack = trustedBottomSideIsBlack,
+                    SideOrientationIsReliable = true,
+                    RecognitionMode = "可信棋盘+唯一合法走法"
+                };
+                detectedBottomSideIsBlack = trustedBottomSideIsBlack;
+                boardScanDiagnostics.Write(
+                    "orientation-legal-recovery",
+                    $"id={scanId} side={recoveredMovingSide} " +
+                    $"move={recoveredMove.From}->{recoveredMove.To}");
+            }
+
             if (!result.SideOrientationIsReliable)
             {
                 newGameOpeningCandidateFrames = 0;
@@ -1971,9 +2009,10 @@ public partial class MainWindow : Window
                         referenceBoard[square] != result.Board[square])
                     .Select(square => $"{square}:{referenceBoard[square]}>{result.Board[square]}")
                     .ToArray();
+            var captureObservationBoard = orientationRecoveryObservedBoard ?? board;
             var captureVisuallyConfirmed = referenceBoard is null ||
                 XiangqiEngine.IsCaptureObservationVisuallyConfirmed(
-                    referenceBoard, board, trackingOccupancy, result.PieceScores);
+                    referenceBoard, captureObservationBoard, trackingOccupancy, result.PieceScores);
             if (referenceBoard is not null &&
                 (occupancyDifferences.Length > 0 ||
                  pieceIdentityDifferences.Length > 0 ||
@@ -3013,6 +3052,47 @@ public partial class MainWindow : Window
 
         allowResync = false;
         return true;
+    }
+
+    internal static bool TryRecoverSingleMoveWithTrustedOrientation(
+        char[] trustedPosition,
+        bool trustedBottomSideIsBlack,
+        bool detectedBottomSideIsBlack,
+        char[] observedPosition,
+        bool[] occupiedSquares,
+        IReadOnlySet<int> uncertainSquares,
+        int expectedFirstSide,
+        IReadOnlyDictionary<int, Dictionary<char, double>>? pieceScores,
+        out char[] recoveredPosition,
+        out int movingSide,
+        out ChessMove move)
+    {
+        recoveredPosition = Array.Empty<char>();
+        movingSide = 0;
+        move = default;
+        if (trustedBottomSideIsBlack != detectedBottomSideIsBlack ||
+            !XiangqiEngine.IsValidPosition(trustedPosition) ||
+            observedPosition.Length != 90 ||
+            occupiedSquares.Length != 90 ||
+            expectedFirstSide is not (0 or 1 or -1) ||
+            Enumerable.Range(0, trustedPosition.Length)
+                .All(square => (trustedPosition[square] != '\0') == occupiedSquares[square]))
+            return false;
+
+        return XiangqiEngine.TryTrackTrustedSinglePlyFromObservation(
+                trustedPosition,
+                observedPosition,
+                occupiedSquares,
+                uncertainSquares,
+                expectedFirstSide,
+                pieceScores,
+                out var hasMatchingMove,
+                out recoveredPosition,
+                out movingSide,
+                out move) &&
+            hasMatchingMove &&
+            movingSide is 1 or -1 &&
+            !recoveredPosition.AsSpan().SequenceEqual(trustedPosition);
     }
 
     private void AdoptObservedOrientationForUntrustedBoard(bool detectedBottomSideIsBlack)

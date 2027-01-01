@@ -593,6 +593,7 @@ internal sealed class HintOverlay : Window
     private Rect? displayedGridArea;
     private bool displayedRotate;
     private double displayedDpiScale;
+    private DoubleAnimation? displayedMovementAnimation;
 
     public HintOverlay()
     {
@@ -696,13 +697,16 @@ internal sealed class HintOverlay : Window
         var movement = new DoubleAnimation(
             from.X - markerRadius, to.X - markerRadius, movementDuration)
         {
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+            RepeatBehavior = RepeatBehavior.Forever
         };
+        displayedMovementAnimation = movement;
         movingMarker.BeginAnimation(Canvas.LeftProperty, movement);
         movingMarker.BeginAnimation(Canvas.TopProperty, new DoubleAnimation(
             from.Y - markerRadius, to.Y - markerRadius, movementDuration)
         {
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+            RepeatBehavior = RepeatBehavior.Forever
         });
         canvas.Children.Add(movingMarker);
         if (!IsVisible)
@@ -724,6 +728,8 @@ internal sealed class HintOverlay : Window
     }
 
     public bool IsShowingMove => IsVisible && canvas.Children.Count > 0;
+    internal bool HasContinuousMoveAnimation =>
+        displayedMovementAnimation?.RepeatBehavior.Equals(RepeatBehavior.Forever) == true;
 
     public bool HideForCapture()
     {
@@ -745,6 +751,7 @@ internal sealed class HintOverlay : Window
         canvas.Children.Clear();
         displayedMove = null;
         displayedGridArea = null;
+        displayedMovementAnimation = null;
         Hide();
     }
 

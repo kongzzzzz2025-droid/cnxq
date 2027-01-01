@@ -48,6 +48,7 @@ internal static class Program
         {
             TestOpeningLineOrientationConflictReclassification();
             TestUnreliableOrientationPreservesTrustedBoard();
+            TestUnreliableOrientationRecoversUniqueLegalMove();
             AssertAnisotropicGridGeometry();
             Console.WriteLine("Board orientation and opening recovery tests passed.");
             return;
@@ -208,6 +209,7 @@ internal static class Program
             TestOpeningLineOrientationConflictReclassification,
             TestProvisionalBoardOrientation,
             TestUnreliableOrientationPreservesTrustedBoard,
+            TestUnreliableOrientationRecoversUniqueLegalMove,
             TestTrustedOrientationFallbackDuringResync,
             TestUniqueChessWindowAutoSelection,
             TestActualMoveDoesNotFollowHint,
@@ -5561,9 +5563,10 @@ internal static class Program
             var move = XiangqiEngine.LegalMoves(board, 1)[0];
             var grid = new Rect(100, 100, 800, 900);
             overlay.ShowMove(grid, move, false, 1);
-            if (!overlay.IsShowingMove || !overlay.HideForCapture() || overlay.IsShowingMove)
+            if (!overlay.IsShowingMove || !overlay.HasContinuousMoveAnimation ||
+                !overlay.HideForCapture() || overlay.IsShowingMove)
                 throw new InvalidOperationException(
-                    "The visible recommendation overlay was not hidden for a screen capture.");
+                    "The continuously animated recommendation overlay was not shown or hidden for capture.");
             if (overlay.HideForCapture())
                 throw new InvalidOperationException(
                     "Hiding an already hidden recommendation overlay reported a second visibility change.");
@@ -5808,6 +5811,14 @@ internal static class Program
             throw new InvalidOperationException(
                 "A non-conflicting trusted orientation was discarded when one evidence source was unavailable.");
 
+        var noisyColorAgainstTrustedOrientation = BoardVision.ResolveBottomSideOrientation(
+            colorEvidence: true, kingEvidence: null,
+            trustedOrientation: false, allowReinference: false);
+        if (noisyColorAgainstTrustedOrientation.BottomSideIsBlack ||
+            !noisyColorAgainstTrustedOrientation.IsReliable)
+            throw new InvalidOperationException(
+                "A noisy color distribution overrode a trusted orientation when king evidence was unavailable.");
+
         var confirmedNewOrientation = BoardVision.ResolveBottomSideOrientation(
             colorEvidence: true, kingEvidence: true,
             trustedOrientation: false, allowReinference: true);
@@ -5972,6 +5983,65 @@ internal static class Program
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
         }
+    }
+
+    private static void TestUnreliableOrientationRecoversUniqueLegalMove()
+    {
+        var trustedPosition = XiangqiEngine.StartingPosition();
+        var expectedMove = XiangqiEngine.LegalMoves(trustedPosition, 1)[0];
+        var observedPosition = ApplyMove(trustedPosition, expectedMove);
+        var occupiedSquares = observedPosition.Select(piece => piece != '\0').ToArray();
+        var uncertainSquares = new HashSet<int>();
+
+        if (!MainWindow.TryRecoverSingleMoveWithTrustedOrientation(
+                trustedPosition,
+                trustedBottomSideIsBlack: false,
+                detectedBottomSideIsBlack: false,
+                observedPosition,
+                occupiedSquares,
+                uncertainSquares,
+                expectedFirstSide: 1,
+                pieceScores: null,
+                out var recoveredPosition,
+                out var movingSide,
+                out var recoveredMove) ||
+            movingSide != 1 ||
+            recoveredMove != expectedMove ||
+            !recoveredPosition.SequenceEqual(observedPosition))
+            throw new InvalidOperationException(
+                "A unique legal move was not recovered when color evidence was unreliable but board orientation was trusted.");
+
+        if (MainWindow.TryRecoverSingleMoveWithTrustedOrientation(
+                trustedPosition,
+                trustedBottomSideIsBlack: false,
+                detectedBottomSideIsBlack: true,
+                observedPosition,
+                occupiedSquares,
+                uncertainSquares,
+                expectedFirstSide: 1,
+                pieceScores: null,
+                out _,
+                out _,
+                out _))
+            throw new InvalidOperationException(
+                "A move was recovered despite a conflicting board orientation.");
+
+        var impossibleOccupancy = trustedPosition.Select(piece => piece != '\0').ToArray();
+        impossibleOccupancy[Array.FindIndex(trustedPosition, piece => piece != '\0')] = false;
+        if (MainWindow.TryRecoverSingleMoveWithTrustedOrientation(
+                trustedPosition,
+                trustedBottomSideIsBlack: false,
+                detectedBottomSideIsBlack: false,
+                trustedPosition,
+                impossibleOccupancy,
+                uncertainSquares,
+                expectedFirstSide: 1,
+                pieceScores: null,
+                out _,
+                out _,
+                out _))
+            throw new InvalidOperationException(
+                "An occupancy pattern without a matching legal move was accepted.");
     }
 
     private static void TestTrustedOrientationFallbackDuringResync()
