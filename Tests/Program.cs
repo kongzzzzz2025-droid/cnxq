@@ -122,9 +122,9 @@ internal static class Program
         }
 
         if ((args.Length == 3 || args.Length == 4) &&
-            args[0] == "--compare-glyph-strategies")
+            args[0] == "--compare-visual-strategies")
         {
-            CompareGlyphStrategies(args[1], args[2], args.Length == 4 ? args[3] : null);
+            CompareVisualStrategies(args[1], args[2], args.Length == 4 ? args[3] : null);
             return;
         }
 
@@ -237,8 +237,6 @@ internal static class Program
             TestForegroundNoiseRemoval,
             TestGlyphNormalization,
             TestGlyphAliasEquivalence,
-            TestPieceGlyphOcrParsing,
-            TestGlyphOcrPreprocessingPreservesDetail,
             TestRimRemovalBeforeGlyphNormalization,
             TestGlyphMaskCompletenessAssessment,
             TestRimRemovedMatchSelection,
@@ -290,7 +288,7 @@ internal static class Program
                 Directory.Delete(startupDirectory, recursive: true);
         }
 
-        var vision = new BoardVision(null, glyphRecognizer: null);
+        var vision = new BoardVision();
         foreach (var fileName in new[] { "basic1.png", "basic2.png" })
         {
             var path = Path.Combine(AppContext.BaseDirectory, "mp", fileName);
@@ -355,7 +353,7 @@ internal static class Program
         string imagePath,
         string outputDirectory,
         PieceClassificationStrategy classificationStrategy =
-            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints)
+            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints)
     {
         BitmapFrame bitmap;
         using (var stream = File.OpenRead(imagePath))
@@ -368,8 +366,6 @@ internal static class Program
         var coreMasks = new Dictionary<int, bool[]>();
         var glyphQuality = new Dictionary<int, (string Variant, string Detail)>();
         var uncertaintyReasons = new Dictionary<int, string>();
-        var ocrAttempts =
-            new Dictionary<int, (string Text, PieceGlyphRecognition? Recognition, char VisualGlyph)>();
         var board = new BoardVision().Read(
             bitmap,
             out var pieces,
@@ -391,9 +387,7 @@ internal static class Program
             glyphQualityObserver: (square, variant, detail) =>
                 glyphQuality[square] = (variant, detail),
             uncertaintyReasonObserver: (square, reason) =>
-                uncertaintyReasons[square] = reason,
-            glyphOcrObserver: (square, text, recognition, visualGlyph) =>
-                ocrAttempts[square] = (text, recognition, visualGlyph));
+                uncertaintyReasons[square] = reason);
         var missingMasks = Enumerable.Range(0, occupiedSquares.Length)
             .Where(square => occupiedSquares[square] && !masks.ContainsKey(square))
             .ToArray();
@@ -481,18 +475,6 @@ internal static class Program
             Path.Combine(outputDirectory, "uncertainty-reasons.csv"),
             reasonReport.ToString(),
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        var ocrReport = new StringBuilder("row,column,raw_text,candidate_glyph,confidence,visual_glyph").AppendLine();
-        foreach (var (square, result) in ocrAttempts.OrderBy(pair => pair.Key))
-            ocrReport.Append(square / 9 + 1).Append(',')
-                .Append(square % 9 + 1).Append(',')
-                .Append(result.Text.Replace(',', ' ')).Append(',')
-                .Append(result.Recognition?.Glyph).Append(',')
-                .Append(result.Recognition?.Confidence.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
-                .AppendLine(result.VisualGlyph.ToString());
-        File.WriteAllText(
-            Path.Combine(outputDirectory, "ocr-attempts.csv"),
-            ocrReport.ToString(),
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "rim-removed-candidates"), rimRemovedMasks);
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "original-candidates"), originalMasks);
         WriteGlyphMaskSet(Path.Combine(outputDirectory, "core-candidates"), coreMasks);
@@ -501,7 +483,7 @@ internal static class Program
             $"{uncertainPieces} are uncertain at squares {string.Join(",", uncertainSquares)}. Grid: {gridBounds}.");
     }
 
-    private static void CompareGlyphStrategies(
+    private static void CompareVisualStrategies(
         string imagePath, string outputDirectory, string? groundTruthPath)
     {
         var strategies = new[]
@@ -513,11 +495,7 @@ internal static class Program
             (
                 Name: "visual-with-count-constraints",
                 Directory: Path.Combine(outputDirectory, "visual-with-count-constraints"),
-                Strategy: PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints),
-            (
-                Name: "ocr-visual-with-count-constraints",
-                Directory: Path.Combine(outputDirectory, "ocr-visual-with-count-constraints"),
-                Strategy: PieceClassificationStrategy.OcrVisualWithPieceCountConstraints)
+                Strategy: PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints)
         };
         foreach (var item in strategies)
             ExportGlyphMasks(imagePath, item.Directory, item.Strategy);
@@ -558,13 +536,12 @@ internal static class Program
             Path.Combine(outputDirectory, "strategy-description.txt"),
             "纯视觉：每个棋格独立选择字形距离最小的合法候选，不使用全局棋子数量限制。\r\n" +
             "视觉加数量约束：使用视觉字形分数和合法位置筛选，再应用全局棋子数量限制。\r\n" +
-            "OCR+视觉+数量约束：对非标准开局中的低置信或候选冲突字形调用离线 Tesseract OCR，与视觉分数融合后再应用全局棋子数量限制；冲突时标记待核对。\r\n" +
-            "三种方式共用相同的棋盘检测、颜色/阵营判断和20x20掩码提取。\r\n",
+            "两种方式共用相同的棋盘检测、颜色/阵营判断和20x20掩码提取。\r\n",
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
         if (groundTruthPath is not null)
             WriteGlyphAccuracyReports(outputDirectory, strategies, manifests, ReadGlyphGroundTruth(groundTruthPath));
-        Console.WriteLine($"Three-strategy comparison saved to {Path.Combine(outputDirectory, "strategy-comparison.csv")}.");
+        Console.WriteLine($"Visual strategy comparison saved to {Path.Combine(outputDirectory, "strategy-comparison.csv")}.");
     }
 
     private static Dictionary<(int Row, int Column), char> ReadGlyphGroundTruth(string path)
@@ -1095,50 +1072,6 @@ internal static class Program
             BoardVision.GlyphsRepresentSamePiece('砲', '炮', isRed: true))
             throw new InvalidOperationException(
                 "Glyph variants should be compared by side-specific piece identity.");
-    }
-
-    private static void TestPieceGlyphOcrParsing()
-    {
-        if (!PieceGlyphOcr.TryParseGlyph("車\r\n", out var glyph) ||
-            glyph != '車' ||
-            PieceGlyphOcr.TryParseGlyph("普通文本車", out _) ||
-            PieceGlyphOcr.TryParseGlyph("車車", out _) ||
-            PieceGlyphOcr.TryParseGlyph(string.Empty, out _))
-            throw new InvalidOperationException(
-                "OCR must return exactly one allowed chess-piece glyph.");
-    }
-
-    private static void TestGlyphOcrPreprocessingPreservesDetail()
-    {
-        var points = new List<(int X, int Y)>();
-        for (var y = 10; y < 30; y++)
-        {
-            points.Add((10, y));
-            points.Add((12, y));
-        }
-
-        using var stream = new MemoryStream(GlyphPreprocessor.CreateOcrImage(points));
-        var image = BitmapFrame.Create(
-            stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        image.Freeze();
-        var pixels = new byte[image.PixelWidth * image.PixelHeight];
-        image.CopyPixels(pixels, image.PixelWidth, 0);
-        var middleRow = image.PixelHeight / 2;
-        var foregroundRuns = 0;
-        var inForeground = false;
-        for (var x = 0; x < image.PixelWidth; x++)
-        {
-            var isForeground = pixels[middleRow * image.PixelWidth + x] < byte.MaxValue;
-            if (isForeground && !inForeground)
-                foregroundRuns++;
-            inForeground = isForeground;
-        }
-
-        if (image.PixelWidth <= BoardVision.GlyphTemplateSize * 5 + 20 ||
-            image.PixelHeight != image.PixelWidth ||
-            foregroundRuns != 2)
-            throw new InvalidOperationException(
-                "OCR preprocessing must retain native glyph detail and preserve narrow stroke gaps.");
     }
 
     private static void TestRimRemovalBeforeGlyphNormalization()
@@ -7530,7 +7463,7 @@ internal static class Program
                 !((char[])recoveryArguments[3]!).SequenceEqual(opening) ||
                 (int)recoveryArguments[4]! != 1)
                 throw new InvalidOperationException(
-                    "Trusted-history recovery did not ignore an unrelated stationary-piece OCR error.");
+                    "Trusted-history recovery did not ignore an unrelated stationary-piece identity error.");
 
             var observedCurrent = (char[])next.Clone();
             observedCurrent[18] = observedCurrent[1];
@@ -8326,7 +8259,6 @@ internal static class Program
         int[]? expectedTrustedSquares = null,
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, string>? uncertaintyReasonObserver = null,
-        IPieceGlyphRecognizer? glyphRecognizer = null,
         Action<char[]>? recognizedBoardObserver = null,
         bool? bottomSideIsBlackOverride = null,
         bool allowOrientationInference = false,
@@ -8451,7 +8383,7 @@ internal static class Program
         {
             uncertaintyReasonObserver?.Invoke(square, reason);
         }
-        var detectedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
+        var detectedBoard = new BoardVision(learnedSamples).Read(
             image, out _, out var grid, out var uncertainPieces, out var uncertainSquares,
             out var detectedOccupancy, out var detectedBottomSideIsBlack,
             out _, out _, glyphMaskObserver: glyphMaskObserver,
@@ -8473,7 +8405,7 @@ internal static class Program
         }
         if (trustedBaseline is not null)
         {
-            var incrementallyDetectedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
+            var incrementallyDetectedBoard = new BoardVision(learnedSamples).Read(
                 image, out _, out _, out _, out var incrementalUncertainSquares,
                 out var incrementalOccupancy, out var incrementalBottomSideIsBlack,
                 out var incrementalScores, out _, trustedBaseline, bottomSideIsBlackOverride: bottomIsBlack);
@@ -8558,7 +8490,7 @@ internal static class Program
         var paddedImage = new RenderTargetBitmap(
             width + cropOffsetX * 2, height + cropOffsetY * 2, 96, 96, PixelFormats.Pbgra32);
         paddedImage.Render(paddedVisual);
-        var paddedBoard = new BoardVision(learnedSamples, glyphRecognizer).Read(
+        var paddedBoard = new BoardVision(learnedSamples).Read(
             paddedImage, out _, out var paddedGrid, out _, out var paddedUncertainSquares,
             out _, out var paddedBottomSideIsBlack);
         if (paddedBottomSideIsBlack != bottomIsBlack)
@@ -8591,7 +8523,7 @@ internal static class Program
             Math.Abs(windowArea.Width - width) > 35 ||
             Math.Abs(windowArea.Height - height) > 35)
             throw new InvalidOperationException($"Automatic localization failed within a game window: {windowArea}.");
-        var recognized = new BoardVision(null, glyphRecognizer).Read(
+        var recognized = new BoardVision().Read(
             image, out var count, out var recognizedGrid, out _, out var recognizedUncertainSquares,
             out _, out var recognizedBottomSideIsBlack);
         if (recognizedBottomSideIsBlack != bottomIsBlack)

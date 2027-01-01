@@ -105,7 +105,6 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(System.Windows.ExitEventArgs e)
     {
-        PieceGlyphOcr.Shutdown();
         licenseService?.Dispose();
         licenseService = null;
         singleInstanceGuard?.Dispose();

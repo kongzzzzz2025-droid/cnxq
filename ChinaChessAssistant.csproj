@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.0.69</Version>
+    <Version>1.0.70</Version>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
@@ -36,10 +36,5 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
-  </ItemGroup>
-  <ItemGroup>
-    <PackageReference Include="TesseractOCR" Version="5.5.2" />
-    <PackageReference Include="TesseractOCR.Languages.Best.ChineseSimplified" Version="1.0.0" />
-    <PackageReference Include="TesseractOCR.Languages.Best.ChineseTraditional" Version="1.0.0" />
   </ItemGroup>
 </Project>

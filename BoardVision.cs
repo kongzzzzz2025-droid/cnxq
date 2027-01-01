@@ -14,8 +14,7 @@ namespace ChinaChessAssistant;
 internal enum PieceClassificationStrategy
 {
     VisualGlyphOnly,
-    VisualGlyphWithPieceCountConstraints,
-    OcrVisualWithPieceCountConstraints
+    VisualGlyphWithPieceCountConstraints
 }
 
 internal sealed class BoardVision
@@ -54,7 +53,7 @@ internal sealed class BoardVision
 
     private static readonly char[] PieceTypes = ['K', 'A', 'E', 'H', 'R', 'C', 'P'];
     private static readonly int[] PieceLimits = [1, 2, 2, 2, 2, 2, 5];
-    internal const int GlyphTemplateSize = GlyphPreprocessor.Size;
+    internal const int GlyphTemplateSize = 20;
     private const double FontTemplateNormalizationExtent = GlyphTemplateSize * 0.9;
     private const double GlyphNormalizationExtent = GlyphTemplateSize * 0.95;
     private const int MinimumGlyphForegroundPoints = 8;
@@ -105,7 +104,6 @@ internal sealed class BoardVision
         new(CreateBaseTemplates);
     private readonly FrozenDictionary<char, bool[][]> templates;
     private readonly Dictionary<(char Glyph, bool IsRed), bool[][]> learnedSampleTemplates;
-    private readonly IPieceGlyphRecognizer? glyphRecognizer;
     internal readonly record struct DiscRim(
         double Radius, double CenterOffsetX, double CenterOffsetY, int Coverage, bool Found);
     private readonly record struct ForegroundPixels(
@@ -126,16 +124,8 @@ internal sealed class BoardVision
         bool HasCircularRimResidual);
 
     public BoardVision(IReadOnlyDictionary<char, BitmapSource[]>? learnedSamples = null)
-        : this(learnedSamples, PieceGlyphOcr.Instance)
-    {
-    }
-
-    internal BoardVision(
-        IReadOnlyDictionary<char, BitmapSource[]>? learnedSamples,
-        IPieceGlyphRecognizer? glyphRecognizer)
     {
         templates = BaseTemplates.Value;
-        this.glyphRecognizer = glyphRecognizer;
         learnedSampleTemplates = new Dictionary<(char Glyph, bool IsRed), bool[][]>();
         if (learnedSamples is null)
             return;
@@ -303,20 +293,16 @@ internal sealed class BoardVision
         Action<int, bool[]>? glyphMaskObserver = null,
         Action<int, bool[], bool[], bool[]>? glyphMaskCandidatesObserver = null,
         PieceClassificationStrategy classificationStrategy =
-            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints,
+            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints,
         Action<int, string, string>? glyphQualityObserver = null,
-        Action<int, string>? uncertaintyReasonObserver = null,
-        Action<int, string, PieceGlyphRecognition?, char>? glyphOcrObserver = null)
+        Action<int, string>? uncertaintyReasonObserver = null)
     {
         var usePieceCountConstraints = classificationStrategy switch
         {
             PieceClassificationStrategy.VisualGlyphOnly => false,
-            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints or
-                PieceClassificationStrategy.OcrVisualWithPieceCountConstraints => true,
+            PieceClassificationStrategy.VisualGlyphWithPieceCountConstraints => true,
             _ => throw new ArgumentOutOfRangeException(nameof(classificationStrategy))
         };
-        var useOcr = classificationStrategy ==
-            PieceClassificationStrategy.OcrVisualWithPieceCountConstraints;
         classificationScores = new Dictionary<int, Dictionary<char, double>>();
         sideOrientationIsReliable = false;
         var image = EnsureBgra32(bitmap);
@@ -716,51 +702,6 @@ internal sealed class BoardVision
                 selectedGlyphPixels = coreGlyphPixels;
             }
             glyphMaskObserver?.Invoke(square, (bool[])selectedGlyphMask.Clone());
-            var visualBestCandidate = glyphScores
-                .OrderBy(candidate => candidate.Value)
-                .FirstOrDefault();
-            var shouldTryOcr = useOcr && !openingLikeLayout && glyphRecognizer is not null &&
-                (glyph == '\0' || qualityIssues.Count > 0 ||
-                 glyphScores.Count > 1 &&
-                 glyphScores.OrderBy(candidate => candidate.Value).Take(2)
-                     .Select(candidate => candidate.Value).Last() - visualBestCandidate.Value < 0.08);
-            var ocrMatched = false;
-            var ocrRecognition = default(PieceGlyphRecognition);
-            if (shouldTryOcr)
-            {
-                ocrMatched = glyphRecognizer!.TryRecognize(
-                    selectedGlyphPixels, out ocrRecognition, out var recognizedText);
-                glyphOcrObserver?.Invoke(
-                    square, recognizedText, ocrMatched ? ocrRecognition : null, visualBestCandidate.Key);
-            }
-            if (ocrMatched && ocrRecognition.Confidence >= 0.45)
-            {
-                var ocrSideMap = isRed ? RedPieces : BlackPieces;
-                if (ocrSideMap.TryGetValue(ocrRecognition.Glyph, out var ocrPiece))
-                {
-                    var visualOcrDistance = glyphScores.TryGetValue(
-                        ocrRecognition.Glyph, out var existingOcrDistance)
-                        ? existingOcrDistance
-                        : bestDistance;
-                    var fusedDistance = visualOcrDistance * 0.30 +
-                        (1.0 - ocrRecognition.Confidence) * 0.70;
-                    if (!glyphScores.TryGetValue(ocrRecognition.Glyph, out existingOcrDistance) ||
-                        fusedDistance < existingOcrDistance)
-                        glyphScores[ocrRecognition.Glyph] = fusedDistance;
-
-                    if (fusedDistance < bestDistance || glyph == '\0')
-                    {
-                        glyph = ocrRecognition.Glyph;
-                        bestDistance = fusedDistance;
-                        if (char.ToUpperInvariant(ocrPiece) == 'K')
-                            kingDistance = fusedDistance;
-                    }
-                    if (ocrRecognition.Glyph != visualBestCandidate.Key &&
-                        ocrRecognition.Confidence < 0.85)
-                        MarkUncertain(square, "OCR 与视觉字形候选不一致");
-                }
-            }
-
             var wasInferred = glyph == '\0';
             if (glyph == '\0')
             {
